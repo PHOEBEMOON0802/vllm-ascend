@@ -35,6 +35,7 @@ uses -- so it carries the real pre-fc norms, the MoE decoder layer, its own
 causal KV cache group, and can run through the regular attention metadata.
 """
 
+import logging
 from collections.abc import Iterable
 
 import torch
@@ -51,6 +52,8 @@ from vllm_ascend.models.qwen3_dflash2 import (
 
 __all__ = ["DMTP2Qwen3ForCausalLM", "DMTP2Qwen3Model", "MTPTokenFusion"]
 
+logger = logging.getLogger(__name__)
+
 # Speculators checkpoints store the frozen MTP block under mtp_layers.0.* with
 # training-side module names; Qwen3.5's MTP predictor uses the original HF
 # names. (Inverse of speculators' MTPConverter remap.)
@@ -64,9 +67,7 @@ _MTP_PREFIX_REMAP: list[tuple[str, str]] = [
     ("mtp_layers.0.", "layers.0."),
 ]
 
-_SUPPORTED_MTP_MODEL_TYPES = frozenset(
-    {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
-)
+_SUPPORTED_MTP_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"})
 
 
 class MTPTokenFusion(nn.Module):
@@ -165,13 +166,9 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
 
         with set_model_tag("dmtp2_mtp"):
-            self.mtp = Qwen3_5MultiTokenPredictor(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp")
-            )
+            self.mtp = Qwen3_5MultiTokenPredictor(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp"))
         self.mtp.requires_grad_(False)
-        assert self.draft_id_to_target_id is None, (
-            "D-MTP2 requires draft_vocab_size == the target vocab size."
-        )
+        assert self.draft_id_to_target_id is None, "D-MTP2 requires draft_vocab_size == the target vocab size."
 
     # -- frozen MTP pass -------------------------------------------------
 
@@ -186,17 +183,28 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         Row t carries ``(h_t, emb(x_{t+1}))`` and its output predicts
         ``x_{t+2}``; the last valid row of each request is the hidden that
         proposes T1. Running the whole batch also keeps the MTP KV in sync.
+
+        The token side is embedded with the draft trunk's embedding (= the
+        frozen verifier embedding, which the checkpoint ships as the trunk's
+        ``embed_tokens.weight``), NOT ``self.mtp``'s own embedding parameter:
+        the draft checkpoint has no key for the MTP block's embed_tokens, so
+        relying on it would feed an all-zero token half into the MTP. The raw
+        ``embed_tokens`` (not ``embed_input_ids``) matches training, which feeds
+        the MTP the plain embedding without the DFlash2 input scale.
         """
-        return self.mtp(input_ids, positions, hidden_states)
+        return self.mtp(
+            input_ids,
+            positions,
+            hidden_states,
+            inputs_embeds=self.model.embed_tokens(input_ids),
+        )
 
     def compute_t1_logits(self, mtp_hidden: torch.Tensor) -> torch.Tensor:
         # The MTP block shares the verifier LM head, which the DFlash loader
         # already shares into self.lm_head.
         return self.logits_processor(self.lm_head, mtp_hidden)
 
-    def fuse_t1_embedding(
-        self, t1_embedding: torch.Tensor, mtp_hidden: torch.Tensor
-    ) -> torch.Tensor:
+    def fuse_t1_embedding(self, t1_embedding: torch.Tensor, mtp_hidden: torch.Tensor) -> torch.Tensor:
         return self.model.fusion(t1_embedding, mtp_hidden)
 
     # -- draft attention / KV wiring -------------------------------------
@@ -204,11 +212,7 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
     def _mtp_attn_layer_names(self) -> list[str]:
         from vllm.model_executor.layers.attention import Attention
 
-        names = [
-            module.layer_name
-            for module in self.mtp.modules()
-            if isinstance(module, Attention)
-        ]
+        names = [module.layer_name for module in self.mtp.modules() if isinstance(module, Attention)]
         assert names, "The frozen MTP block registered no attention layers."
         return names
 
@@ -227,7 +231,9 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         trunk_weights: list[tuple[str, torch.Tensor]] = []
         mtp_weights: list[tuple[str, torch.Tensor]] = []
+        ckpt_keys: set[str] = set()
         for name, weight in weights:
+            ckpt_keys.add(name)
             if name.startswith("mtp_layers."):
                 mtp_weights.append((self._remap_mtp_key(name), weight))
             else:
@@ -236,6 +242,75 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         if mtp_weights:
             self.mtp.load_weights(mtp_weights)
         super().load_weights(trunk_weights)
+        self._audit_critical_weights(ckpt_keys)
+
+    def _audit_critical_weights(self, ckpt_keys: set[str]) -> None:
+        """Log whether the DMTP2-critical modules were actually loaded.
+
+        The trunk loader raises on unexpected checkpoint keys but stays silent
+        when a module parameter has NO matching checkpoint key -- it simply
+        keeps its init value, which for a zero-initialized parameter is
+        invisible at runtime (e.g. an unloaded fusion residual degrades slot 1
+        to the bare T1 embedding). The MTP block's own embed_tokens is the
+        known exception: the draft checkpoint has no key for it, and
+        ``mtp_forward`` passes the trunk embedding via ``inputs_embeds``, so the
+        parameter being zero is expected and harmless.
+        """
+        groups = {
+            "fusion": self.model.fusion,
+            "candidate_selector": getattr(self.model, "candidate_selector", None),
+            "draft_embed": getattr(self.model, "embed_tokens", None),
+            "mtp": self.mtp,
+        }
+        for group_name, module in groups.items():
+            if module is None:
+                logger.warning("DMTP2 weight audit: no %s module", group_name)
+                continue
+            total = zero = 0
+            for pname, param in module.named_parameters():
+                total += 1
+                if torch.count_nonzero(param).item() != 0:
+                    continue
+                zero += 1
+                if group_name == "mtp" and pname.startswith("embed_tokens"):
+                    logger.info(
+                        "DMTP2 weight audit: mtp.%s is all-zero (expected: the "
+                        "MTP token side embeds via the trunk embedding, passed "
+                        "as inputs_embeds).",
+                        pname,
+                    )
+                    continue
+                logger.warning(
+                    "DMTP2 weight audit: %s.%s is ALL-ZERO after loading "
+                    "(shape=%s) -- no matching checkpoint key, the parameter "
+                    "keeps its initialization.",
+                    group_name,
+                    pname,
+                    tuple(param.shape),
+                )
+            logger.info(
+                "DMTP2 weight audit: %s: %d params, %d all-zero",
+                group_name,
+                total,
+                zero,
+            )
+        # Which checkpoint keys exist for each critical prefix (catches a
+        # missing/renamed export on the training side).
+        for prefix in ("fusion.", "candidate_selector.", "mtp_layers."):
+            matched = sorted(k for k in ckpt_keys if k.startswith(prefix))
+            if matched:
+                logger.info(
+                    "DMTP2 weight audit: checkpoint has %d %s* keys: %s",
+                    len(matched),
+                    prefix,
+                    matched[:8],
+                )
+            else:
+                logger.warning(
+                    "DMTP2 weight audit: checkpoint has NO %s* keys -- the "
+                    "corresponding module keeps its initialization.",
+                    prefix,
+                )
 
     @staticmethod
     def _remap_mtp_key(name: str) -> str:
