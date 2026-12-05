@@ -19,10 +19,9 @@
 Port of the upstream reference implementation (vLLM ``qwen3_dmtp2``): the
 DFlash2 trunk (grouped convolutions + candidate selector) plus a frozen
 first-token path. The verifier's native MTP block proposes T1 each round and a
-zero-initialized residual fusion folds the MTP hidden into T1's slot embedding:
-
-    delta = W_f [RMS_e(e_T1); RMS_m(h_MTP)]
-    e~_T1 = e_T1 + delta
+residual fusion folds the MTP hidden into T1's slot embedding. DMTP2DraftModel
+projects the normalized token and MTP states together. DFlash2T1ResidualDraftModel
+adds a low-rank SiLU projection of the normalized MTP state to the token.
 
 The draft block is ``[anchor, T1, MASK x (B-2)]``: slot 0 is the bonus token,
 slot 1 carries T1 (proposed by the frozen MTP block before the DFlash2 pass),
@@ -37,15 +36,19 @@ causal KV cache group, and can run through the regular attention metadata.
 
 import logging
 from collections.abc import Iterable
+from copy import copy
 
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.utils import maybe_prefix
 
+from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
 from vllm_ascend.models.qwen3_dflash2 import (
+    DFlash2Qwen3DecoderLayer,
     DFlash2Qwen3ForCausalLM,
     DFlash2Qwen3Model,
 )
@@ -113,6 +116,57 @@ class MTPTokenFusion(nn.Module):
         return token_embedding + self.fusion_proj(fused)
 
 
+class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
+    """All slots in the standalone draft see the same context window."""
+
+    def __init__(self, vllm_config, *, config, layer_idx, **kwargs):
+        self.window = config.dflash_config["draft_layer_context_windows"][layer_idx]
+        self.slots = config.dflash_config["block_size"]
+        # Reserve enough pages for the oldest visible prefix even at the last
+        # proposal slot. The exact window is applied at the anchor below.
+        layer_config = copy(config)
+        layer_config.dflash_config = dict(config.dflash_config, use_swa=True, swa_window_size=self.window + self.slots)
+        super().__init__(vllm_config, config=layer_config, layer_idx=layer_idx, **kwargs)
+
+    def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        attention = self.self_attn
+        layer = attention.attn
+        metadata = get_forward_context().attn_metadata
+        if metadata is None:  # memory profiling before pages have been allocated
+            return super().attend(positions, hidden_states)
+        tables = metadata[layer.layer_name].block_tables
+        tokens = hidden_states.shape[0]
+        # A graph-padded tail need not contain a full request.
+        requests = min(tokens // self.slots, tables.shape[0])
+        active = requests * self.slots
+        if active == 0:
+            return torch.zeros_like(hidden_states)
+        qkv, _ = attention.qkv_proj(hidden_states[:active])
+        q, k, v = qkv.split((attention.q_size, attention.kv_size, attention.kv_size), dim=-1)
+        dim = attention.head_dim
+        q = attention.q_norm(q.reshape(active, -1, dim)).flatten(1)
+        k = attention.k_norm(k.reshape(active, -1, dim)).flatten(1)
+        q, k = attention.rotary_emb(positions[:active], q, k)
+        key_pages, value_pages = layer.kv_cache
+        if key_pages.dtype != k.dtype or value_pages.dtype != v.dtype:
+            raise ValueError("T1 residual window attention requires unquantized draft KV matching the draft dtype")
+        if getattr(layer.impl, "use_bnsd_kv_cache", False):
+            key_pages, value_pages = key_pages.transpose(1, 2), value_pages.transpose(1, 2)
+        rows = (requests, self.slots, -1, dim)
+        output = anchor_window_attention(
+            q.reshape(rows),
+            k.reshape(rows),
+            v.reshape(rows),
+            positions[: active : self.slots],
+            key_pages,
+            value_pages,
+            tables[:requests],
+            self.window,
+        )
+        output, _ = attention.o_proj(output.reshape(active, attention.q_size))
+        return nn.functional.pad(output, (0, 0, 0, tokens - active))
+
+
 class DMTP2Qwen3Model(DFlash2Qwen3Model):
     """DFlash2 draft trunk that also owns the T1 fusion module."""
 
@@ -123,17 +177,45 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
         start_layer_id: int = 0,
         prefix: str = "",
     ) -> None:
+        residual_export = (
+            "DFlash2T1ResidualDraftModel" in vllm_config.speculative_config.draft_model_config.architectures
+        )
+        if residual_export:
+            parallel = vllm_config.parallel_config
+            if parallel.prefill_context_parallel_size > 1 or parallel.decode_context_parallel_size > 1:
+                raise NotImplementedError("T1 residual window attention requires local context pages (PCP=DCP=1)")
+            self.decoder_layer_cls = T1ResidualDecoderLayer
         super().__init__(
             vllm_config=vllm_config,
             start_layer_id=start_layer_id,
             prefix=prefix,
         )
-        self.fusion = MTPTokenFusion(
-            hidden_size=self.config.hidden_size,
-            rms_norm_eps=self.config.rms_norm_eps,
-            params_dtype=vllm_config.model_config.dtype,
-            prefix=maybe_prefix(prefix, "fusion"),
-        )
+        dc = self.config.dflash_config
+        if residual_export:
+            if not (dc.get("mtp_hidden_only") and dc.get("mtp_t1_residual") and dc.get("mtp_t1_residual_type") is None):
+                raise ValueError("Expected a hidden-only RMS/SiLU T1 residual draft")
+            if dc["block_size"] != 1 + vllm_config.speculative_config.num_speculative_tokens:
+                raise ValueError(f"Set num_speculative_tokens to {dc['block_size'] - 1} for this T1 residual draft")
+            if self.config.hidden_norm_zero_centered_gamma:
+                self.hidden_norm = GemmaRMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
+            self.mtp_prefix_conditioner = T1HiddenResidual(
+                self.config.hidden_size, dc["mtp_prefix_rank"], dc["mtp_prefix_eps"], vllm_config.model_config.dtype
+            )
+        else:
+            self.fusion = MTPTokenFusion(
+                hidden_size=self.config.hidden_size,
+                rms_norm_eps=self.config.rms_norm_eps,
+                params_dtype=vllm_config.model_config.dtype,
+                prefix=maybe_prefix(prefix, "fusion"),
+            )
+
+    def _build_fused_kv_buffers(self):
+        super()._build_fused_kv_buffers()
+        if isinstance(self.hidden_norm, GemmaRMSNorm):
+            # The upstream fused path takes an ordinary gain; the Ascend path
+            # calls hidden_norm directly and keeps its zero-centered parameter.
+            weight = self.hidden_norm.weight
+            self._hidden_norm_weight = (1 + weight.detach().float()).to(weight.dtype)
 
 
 class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
@@ -149,6 +231,17 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         # MTP block is built from the verifier architecture the draft was
         # trained against.
         target_text_config = vllm_config.model_config.hf_text_config
+        self.residual_export = hasattr(self.model, "mtp_prefix_conditioner")
+        if self.residual_export:
+            self.has_own_embed_tokens = False
+            target_config = vllm_config.speculative_config.target_model_config
+            self.mtp_source = (target_config.model, target_config.revision, vllm_config.load_config.download_dir)
+            if (self.config.hidden_size, self.config.num_target_layers, self.config.vocab_size) != (
+                target_text_config.hidden_size,
+                target_text_config.num_hidden_layers,
+                target_text_config.vocab_size,
+            ):
+                raise ValueError("T1 residual draft hidden size, target depth or vocabulary differs from the target")
         if target_text_config.model_type not in _SUPPORTED_MTP_MODEL_TYPES:
             raise NotImplementedError(
                 "D-MTP2 builds its frozen MTP block from Qwen3.5-family "
@@ -205,6 +298,8 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         return self.logits_processor(self.lm_head, mtp_hidden)
 
     def fuse_t1_embedding(self, t1_embedding: torch.Tensor, mtp_hidden: torch.Tensor) -> torch.Tensor:
+        if self.residual_export:
+            return self.model.mtp_prefix_conditioner(t1_embedding, mtp_hidden)
         return self.model.fusion(t1_embedding, mtp_hidden)
 
     # -- draft attention / KV wiring -------------------------------------
@@ -239,10 +334,21 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
             else:
                 # fusion.* flows through the parent loader as model.fusion.*.
                 trunk_weights.append((name, weight))
-        if mtp_weights:
+        if self.residual_export:
+            required = {"mtp_prefix_conditioner.down.weight", "mtp_prefix_conditioner.up.weight", "hidden_norm.weight"}
+            if missing := required - ckpt_keys:
+                raise ValueError(f"T1 residual draft is missing weights: {sorted(missing)}")
+            if mtp_weights:
+                raise ValueError("Standalone T1 residual draft must use the target's native MTP weights")
+            loaded = self.mtp.load_weights(target_mtp_weights(*self.mtp_source))
+            expected = {name for name, _ in self.mtp.named_parameters() if not name.startswith("embed_tokens.")}
+            if missing := expected - loaded:
+                raise ValueError(f"Incomplete native MTP in target {self.mtp_source[0]}: {sorted(missing)}")
+        elif mtp_weights:
             self.mtp.load_weights(mtp_weights)
         super().load_weights(trunk_weights)
-        self._audit_critical_weights(ckpt_keys)
+        if not self.residual_export:
+            self._audit_critical_weights(ckpt_keys)
 
     def _audit_critical_weights(self, ckpt_keys: set[str]) -> None:
         """Log whether the DMTP2-critical modules were actually loaded.

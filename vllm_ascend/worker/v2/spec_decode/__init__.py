@@ -36,7 +36,8 @@ def init_speculator(
     """
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if speculative_config.enforce_eager:
+    architectures = getattr(getattr(speculative_config, "draft_model_config", None), "architectures", None) or ()
+    if speculative_config.enforce_eager or "DFlash2T1ResidualDraftModel" in architectures:
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE
@@ -66,14 +67,13 @@ def init_speculator(
 
         return AscendDSparkSpeculator(vllm_config, device)
     if speculative_config.use_dflash():
-        draft_architectures = speculative_config.draft_model_config.architectures or ()
-        if "DMTP2DraftModel" in draft_architectures:
+        if {"DMTP2DraftModel", "DFlash2T1ResidualDraftModel"}.intersection(architectures):
             from vllm_ascend.worker.v2.spec_decode.dmtp2.speculator import (
                 AscendDMTP2Speculator,
             )
 
             return AscendDMTP2Speculator(vllm_config, device)
-        if "DFlash2DraftModel" in draft_architectures:
+        if "DFlash2DraftModel" in architectures:
             from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
                 AscendDFlash2Speculator,
             )

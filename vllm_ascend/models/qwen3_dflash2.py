@@ -131,6 +131,9 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         self.attention_conv = DFlashGroupedConv(**conv_args, prefix=maybe_prefix(prefix, "attention_conv"))
         self.mlp_conv = DFlashGroupedConv(**conv_args, prefix=maybe_prefix(prefix, "mlp_conv"))
 
+    def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.self_attn(positions=positions, hidden_states=hidden_states)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -144,7 +147,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             hidden_states = self.input_layernorm(hidden_states)
 
         hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = self.attend(positions, hidden_states)
         hidden_states = self.attention_conv.finish(hidden_states, coefficients)
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

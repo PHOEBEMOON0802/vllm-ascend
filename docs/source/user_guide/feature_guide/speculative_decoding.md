@@ -1063,3 +1063,15 @@ Upstream vLLM's synthetic path draws the per-token uniform numbers with `tl_rand
 - **MRV2** (`vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py`, used when the V2 model runner is enabled): the uniform draw is generated **inside** `_probabilistic_rejection_kernel` with `SYNTHETIC_MODE=True`, using a 1-element-block fp32 `tl.rand` clamped to `[2^-31, 1)` — equivalent to upstream's `includes_zero=False` semantics. Both greedy and sampling temperatures are supported, and the first rejected position is followed by a resampled/bonus token from the target distribution, as in `standard` mode.
 
 The configuration interface (`rejection_sample_method`, `synthetic_acceptance_rates`, `synthetic_acceptance_length`) is identical on both paths.
+
+## Qwen3.6-35B-A3B with a standalone DMTP draft
+
+Pass the Speculators export directory containing `config.json` and `model.safetensors` as the speculative model. The MRV2 runner recognizes `DFlash2T1ResidualDraftModel`, loads the native `mtp.*` weights from the target safetensors checkpoint and shares its embedding and LM head. The 35B recipe uses eight slots and seven speculative tokens.
+
+```shell
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.6-35B-A3B \
+  --dtype bfloat16 --tensor-parallel-size 4 --max-model-len 3072 \
+  --speculative-config '{"method":"dflash","model":"/models/my-run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
+```
+
+The residual draft runs eagerly with unquantized draft KV and local context pages (PCP and DCP size 1). Each block attends to all eight slots and up to 2048 tokens strictly before the anchor. The target model can use its own graph settings.

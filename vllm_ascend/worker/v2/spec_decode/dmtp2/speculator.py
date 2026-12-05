@@ -136,6 +136,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     # -- bring-up ---------------------------------------------------------
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # The residual export gathers from this step's layer block tables. The
+        # existing ACL graph manager updates FIA arguments, not these gathers.
+        if getattr(getattr(self, "model", None), "residual_export", False):
+            cudagraph_mode = CUDAGraphMode.NONE
         # Only the DFlash2 pass is captured (via ``_generate_draft``). The
         # frozen-MTP pass and the T1 injection stay eager in ``propose``: they
         # write ``t1_tokens`` / ``t1_hidden`` / the draft input buffers before
@@ -149,6 +153,15 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
+        if model.residual_export:
+            target_lm = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+            target_inner = getattr(target_lm, "model", target_lm)
+            embedding = target_inner.embed_tokens
+            if model.model.embed_tokens is not getattr(embedding, "base_layer", embedding):
+                raise ValueError("Standalone T1 residual draft requires the target token embedding")
+            head = getattr(target_lm, "lm_head", None) or getattr(target_model, "lm_head", None)
+            if head is None or model.lm_head is not head:
+                raise ValueError("Standalone T1 residual draft requires the target LM head")
         # The MTP block embeds the shifted target tokens with the verifier's
         # embedding, which the draft already shares with the target.
         model.mtp.embed_tokens = model.model.embed_tokens
