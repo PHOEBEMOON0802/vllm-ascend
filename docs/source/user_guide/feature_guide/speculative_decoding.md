@@ -1074,4 +1074,6 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.6-35B-A3B \
   --speculative-config '{"method":"dflash","model":"/models/my-run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy"}'
 ```
 
+For this 40-layer target, MRV2 sends the output of decoder layer 40, before the target's final RMSNorm, to the frozen MTP. The draft trunk uses the outputs of layers 2, 7, 12, 17, 23, 28, 33 and 38 (one-based), matching the training capture order.
+
 The residual draft runs eagerly with unquantized draft KV and local context pages (PCP and DCP size 1). Each block attends to all eight slots and up to 2048 tokens strictly before the anchor. The target model can use its own graph settings.

@@ -52,6 +52,7 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as _dflash2_spec
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     prepare_prefill_inputs,
 )
@@ -154,7 +155,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     ) -> nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
         if model.residual_export:
-            target_lm = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+            target_lm = (
+                target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+            )
             target_inner = getattr(target_lm, "model", target_lm)
             embedding = target_inner.embed_tokens
             if model.model.embed_tokens is not getattr(embedding, "base_layer", embedding):
@@ -162,6 +165,18 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             head = getattr(target_lm, "lm_head", None) or getattr(target_model, "lm_head", None)
             if head is None or model.lm_head is not head:
                 raise ValueError("Standalone T1 residual draft requires the target LM head")
+
+            # MRV2 has configured the target's auxiliary taps and built the
+            # draft FC for exactly those taps. Add the final decoder residual
+            # on the target only, before warmup / target graph capture.
+            trunk_layers = get_eagle3_aux_layers_from_config(self.speculative_config) or ()
+            final_layer = model.config.num_target_layers
+            if not trunk_layers or not all(0 <= layer <= final_layer for layer in trunk_layers):
+                raise ValueError(f"Invalid DMTP trunk capture layers {trunk_layers} for target depth {final_layer}")
+            self.num_trunk_captures = len(trunk_layers)
+            capture_layers = trunk_layers if final_layer in trunk_layers else (*trunk_layers, final_layer)
+            self.num_target_captures = len(capture_layers)
+            target_model.set_aux_hidden_state_layers(capture_layers)
         # The MTP block embeds the shifted target tokens with the verifier's
         # embedding, which the draft already shares with the target.
         model.mtp.embed_tokens = model.model.embed_tokens
@@ -271,6 +286,16 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
+        mtp_input = last_hidden_states
+        if self.model.residual_export:
+            if aux_hidden_states is None or len(aux_hidden_states) != self.num_target_captures:
+                raise ValueError(
+                    f"Expected {self.num_target_captures} DMTP target captures including the final pre-norm residual"
+                )
+            # vLLM emits captures in decoder execution order. If the trunk
+            # already uses the final layer, both consumers share that tensor.
+            mtp_input = aux_hidden_states[-1]
+            aux_hidden_states = aux_hidden_states[: self.num_trunk_captures]
         if dummy_run:
             # Profiling paths skip the real MTP pass; the fusion then adds a
             # zero-normed residual to a mask-token slot, which is shape-exact.
@@ -283,7 +308,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
                 input_batch,
                 attn_metadata,
                 slot_mappings,
-                last_hidden_states,
+                mtp_input,
                 num_sampled,
                 num_rejected,
                 last_sampled,
