@@ -90,6 +90,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
+    is_dmtp_gqa_layer,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -384,6 +385,8 @@ def _annotate_dspark_groups(groups, layer_configs):
 
 def _get_native_replicated_draft_pools(groups):
     """Reserve a disjoint backing region for each replicated dense draft group."""
+    if any(is_dmtp_gqa_layer(name) for group in groups for name in group.layer_names):
+        return None  # The Qwen4 planner charges both QSA slabs and private draft pages.
     if not any(issubclass(group.manager_cls, MambaManager) for group in groups):
         return None
     target_groups = []
@@ -407,6 +410,8 @@ def _get_replicated_draft_pools(
     groups: list[KVCacheGroupSpec],
 ) -> list[list[KVCacheGroupSpec]] | None:
     """Keep contiguous dense draft K/V outside the target/state alias pool."""
+    if any(is_dmtp_gqa_layer(name) for group in groups for name in group.layer_names):
+        return None  # The Qwen4 planner charges both QSA slabs and private draft pages.
     has_mamba = False
     target_groups = []
     draft_pools = []

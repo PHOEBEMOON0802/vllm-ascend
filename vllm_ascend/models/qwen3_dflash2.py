@@ -24,11 +24,11 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv as UpstreamDFlashGroupedConv
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
+from vllm_ascend.models.qwen4_exp.dmtp_config import AscendDFlash2Config, is_qwen4_dmtp
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.vocab_parallel_embedding import (
@@ -444,7 +444,18 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     # vLLM #52816 likewise routes the draft model through this class factory.
     model_cls = DFlash2Qwen3Model
 
-    speculator_config_class = DFlash2SpeculatorConfig
+    speculator_config_class = AscendDFlash2Config
+
+    def __new__(cls, *, vllm_config=None, prefix=""):
+        if (
+            cls is DFlash2Qwen3ForCausalLM
+            and vllm_config is not None
+            and is_qwen4_dmtp(vllm_config.speculative_config.draft_model_config.hf_config)
+        ):
+            from vllm_ascend.models.qwen4_exp.dmtp import Qwen4DMTPForCausalLM
+
+            return super().__new__(Qwen4DMTPForCausalLM)
+        return super().__new__(cls)
 
     # Share the target LM head so compute_candidates can top-k the full vocab.
     has_own_lm_head = False

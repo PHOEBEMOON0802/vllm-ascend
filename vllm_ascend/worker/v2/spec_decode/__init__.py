@@ -28,10 +28,13 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
+from vllm_ascend.models.qwen4_exp.dmtp_config import QWEN4_DMTP_SPECULATOR
+
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
 
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
+    QWEN4_DMTP_SPECULATOR: QWEN4_DMTP_SPECULATOR,
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
         "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
     ),

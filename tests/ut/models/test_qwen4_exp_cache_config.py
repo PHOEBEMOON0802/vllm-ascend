@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DMTP_GQA,
     GDN,
     HIDDEN,
     PLE,
@@ -1431,3 +1432,16 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
     aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
+
+
+def test_qwen4_dmtp_private_gqa_pages():
+    groups = _groups()
+    name = "qwen4_dmtp.model.layers.44.self_attn.attn"
+    base = get_qwen4_exp_pool_bytes_per_block(groups)
+    spec = groups[0].kv_cache_spec
+    groups.append(KVCacheGroupSpec([name], spec))
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert layout.owner(name).role == DMTP_GQA
+    for slot in range(layout.slot_count):
+        assert name not in layout.slot_shared_by(slot)
+    assert get_qwen4_exp_pool_bytes_per_block(groups) == base + spec.page_size_bytes

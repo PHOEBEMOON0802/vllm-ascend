@@ -45,6 +45,12 @@ QSA_COMPRESSED: Final = "qsa_compressed"
 GDN: Final = "gdn"
 PLE: Final = "ple"
 HIDDEN: Final = "hidden"
+DMTP_GQA: Final = "dmtp_gqa"
+PRIVATE_ROLES = (HIDDEN, PLE, DMTP_GQA)
+
+
+def is_dmtp_gqa_layer(name: str) -> bool:
+    return name.startswith("qwen4_dmtp.") and name.endswith(".self_attn.attn")
 
 
 @dataclass(frozen=True)
@@ -97,7 +103,7 @@ class Qwen4KVCacheLayout:
         return next(owner for owner in self.owners if owner.layer_name == layer_name)
 
     def slot_shared_by(self, slot: int) -> list[str]:
-        return [owner.layer_name for owner in self.owners if owner.role not in (HIDDEN, PLE) and owner.slot == slot]
+        return [owner.layer_name for owner in self.owners if owner.role not in PRIVATE_ROLES and owner.slot == slot]
 
     def region_name_for_owner(self, layer_name: str) -> str:
         return {
@@ -109,6 +115,8 @@ class Qwen4KVCacheLayout:
 
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
+    if is_dmtp_gqa_layer(layer_name) and isinstance(spec, AttentionSpec):
+        return DMTP_GQA
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
@@ -184,6 +192,7 @@ def build_qwen4_kv_cache_layout(
         GDN: [],
         PLE: [],
         HIDDEN: [],
+        DMTP_GQA: [],
     }
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
@@ -320,8 +329,9 @@ def build_qwen4_kv_cache_layout(
             owners.append(CacheOwner(layer_name, spec, role, slot, group_id))
             group_slots[group_id] = slot + 1
     owners.extend(
-        CacheOwner(layer_name, spec, HIDDEN, slot, owner_group_ids[layer_name])
-        for slot, (layer_name, spec) in enumerate(role_members[HIDDEN])
+        CacheOwner(layer_name, spec, role, slot, owner_group_ids[layer_name])
+        for role in (HIDDEN, DMTP_GQA)
+        for slot, (layer_name, spec) in enumerate(role_members[role])
     )
     layout = Qwen4KVCacheLayout(
         regions=tuple(regions),
@@ -340,7 +350,7 @@ def build_qwen4_kv_cache_layout(
         assert region.offset % alignment == 0
         assert region.end <= slot_backing_size
     for owner in layout.owners:
-        if owner.role in (HIDDEN, PLE):
+        if owner.role in PRIVATE_ROLES:
             continue
         region = layout.region(layout.region_name_for_owner(owner.layer_name))
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
@@ -613,7 +623,7 @@ def get_qwen4_exp_pool_bytes_per_block(
     layout = build_qwen4_kv_cache_layout(kv_cache_groups, num_blocks=1)
     if layout is None:
         return None
-    private_bytes = sum(_private_page_bytes(owner) for owner in layout.owners if owner.role in (HIDDEN, PLE))
+    private_bytes = sum(_private_page_bytes(owner) for owner in layout.owners if owner.role in PRIVATE_ROLES)
     return layout.slot_count * layout.slot_backing_size + private_bytes
 
 
@@ -623,6 +633,11 @@ def get_qwen4_exp_kv_cache_groups(
     get_default_groups: Callable[[VllmConfig, dict[str, KVCacheSpec]], list[KVCacheGroupSpec]],
 ) -> list[KVCacheGroupSpec] | None:
     """Build model-specific alias lifetimes on top of upstream grouping."""
+    # Let the normal GQA planner group the sliding and full draft layers.
+    # A full GQA layer must not enter the target's main/compressed QSA group.
+    draft_specs = {name: spec for name, spec in kv_cache_spec.items() if is_dmtp_gqa_layer(name)}
+    if draft_specs:
+        kv_cache_spec = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
@@ -648,6 +663,8 @@ def get_qwen4_exp_kv_cache_groups(
     groups = get_default_groups(vllm_config, aligned_specs)
     groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
+    if draft_specs:
+        groups.extend(get_default_groups(vllm_config, draft_specs))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
         len(owners[0]) + len(owners[1]),
@@ -680,7 +697,7 @@ def get_qwen4_exp_kv_cache_config(
     if probe is None:
         return None
 
-    private_owners = [owner for owner in probe.owners if owner.role in (HIDDEN, PLE)]
+    private_owners = [owner for owner in probe.owners if owner.role in PRIVATE_ROLES]
     private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
     slab_bytes_per_block = probe.slot_backing_size
     bytes_per_block = probe.slot_count * slab_bytes_per_block + private_bytes_per_block
