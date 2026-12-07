@@ -61,7 +61,9 @@ class DeepseekV41Compressor(nn.Module):
             self.state_cache.kv_cache[0].squeeze(-2),
             metadata.c2_ring_metadata,
             self._ring_pooled[: kv.shape[0]],
-            max_query_len=metadata.max_query_len,
+            # A small capture bucket may contain fewer rows than the
+            # per-request upper bound shared by all verification buckets.
+            max_query_len=min(metadata.max_query_len, kv.shape[0]),
             num_cores=self._ring_num_cores,
         )
         return self.norm(pooled)

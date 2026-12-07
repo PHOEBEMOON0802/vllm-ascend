@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -37,6 +37,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_storage_block_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -823,7 +824,26 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         vllm_config: VllmConfig,
         kv_cache_spec,
     ) -> AttentionCGSupport:
-        return AttentionCGSupport.UNIFORM_BATCH
+        spec = vllm_config.speculative_config
+        if not (spec and spec.method == "dspark" and spec.enable_adaptive_verification and uses_a5_packed_cache()):
+            return AttentionCGSupport.UNIFORM_BATCH
+
+        # vLLM 0.30 only accepts ALWAYS for adaptive verification. Limit that
+        # capability to the separate, width-bounded decode graphs on 950DT.
+        parallel = vllm_config.parallel_config
+        if (
+            cls is not AscendDSAV41MetadataBuilder
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+        ):
+            raise ValueError("DeepSeek V4.1 adaptive DSpark on 950DT requires context parallelism to be disabled.")
+        if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+            raise ValueError("DeepSeek V4.1 adaptive DSpark on 950DT requires FULL_DECODE_ONLY on the target.")
+        # Rejection may roll back to the anchor after all proposed rows were
+        # written. The whole verification block must fit in the C2 state ring.
+        if 1 + spec.num_speculative_tokens > STATE_RING_ROWS:
+            raise ValueError(f"DSpark anchor and draft tokens must fit within {STATE_RING_ROWS} C2 ring rows.")
+        return AttentionCGSupport.ALWAYS
 
     def build_for_cudagraph_capture(
         self,

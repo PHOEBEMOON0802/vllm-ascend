@@ -15,8 +15,9 @@ pytest.importorskip(
 
 import torch
 import torch_npu
-from vllm.config import set_current_vllm_config
+from vllm.config import CUDAGraphMode, set_current_vllm_config
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.kv_cache_interface import CircularBufferSpec
 
@@ -57,6 +58,52 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
+
+
+@pytest.mark.parametrize(
+    "adaptive,packed,k,mode,pcp,dcp,expected",
+    [
+        (False, True, 5, "FULL_DECODE_ONLY", 1, 1, AttentionCGSupport.UNIFORM_BATCH),
+        (True, False, 5, "FULL_DECODE_ONLY", 1, 1, AttentionCGSupport.UNIFORM_BATCH),
+        (True, True, 5, "FULL_DECODE_ONLY", 1, 1, AttentionCGSupport.ALWAYS),
+        (True, True, 31, "FULL_DECODE_ONLY", 1, 1, AttentionCGSupport.ALWAYS),
+        (True, True, 32, "FULL_DECODE_ONLY", 1, 1, "C2 ring"),
+        (True, True, 5, "FULL", 1, 1, "FULL_DECODE_ONLY"),
+        (True, True, 5, "FULL_DECODE_ONLY", 2, 1, "context parallelism"),
+        (True, True, 5, "FULL_DECODE_ONLY", 1, 2, "context parallelism"),
+    ],
+)
+def test_950dt_dspark_graph_support(monkeypatch, adaptive, packed, k, mode, pcp, dcp, expected):
+    monkeypatch.setattr(dsa_v41, "uses_a5_packed_cache", lambda: packed)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dspark", enable_adaptive_verification=adaptive, num_speculative_tokens=k
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode[mode]),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
+    )
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            AscendDSAV41MetadataBuilder.get_cudagraph_support(config, None)
+    else:
+        assert AscendDSAV41MetadataBuilder.get_cudagraph_support(config, None) == expected
+
+
+def test_c2_small_capture_bucket(monkeypatch):
+    from vllm_ascend.ops.triton.compressor import compressor_triton
+
+    launch = Mock(return_value=torch.ones(2, 64, dtype=torch.bfloat16))
+    monkeypatch.setattr(compressor_triton, "compressor_from_projected", launch)
+    compressor = SimpleNamespace(
+        state_cache=SimpleNamespace(kv_cache=[torch.empty(1, 32, 1, 128)]),
+        _ring_pooled=torch.empty(2, 64, dtype=torch.bfloat16),
+        _ring_num_cores=1,
+        norm=torch.nn.Identity(),
+    )
+    kv = torch.ones(2, 64)
+    metadata = SimpleNamespace(max_query_len=6, c2_ring_metadata=torch.empty(5, 2, dtype=torch.int32))
+    DeepseekV41Compressor.pool_projected(compressor, kv, kv, metadata)
+    assert launch.call_args.kwargs["max_query_len"] == 2
 
 
 @pytest.fixture(autouse=True)

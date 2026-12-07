@@ -312,6 +312,38 @@ use the matching vLLM revision recorded in
         }'
     ```
 
+    **Testing adaptive DSpark verification on 950DT.** Use the command above as
+    the fixed-width baseline. To let the target verify fewer draft tokens on
+    lower-confidence requests, replace its speculative configuration with
+    `--speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":false,"enable_adaptive_verification":true}'`.
+    Five remains the maximum number proposed per request. Keep the target in
+    `FULL_DECODE_ONLY` mode and use PCP=1 and DCP=1. The anchor plus the
+    maximum number of draft tokens must fit in the 32-row compressor ring.
+
+    For a first A/B, use the same checkpoint, warm-up, graph sizes, prompt
+    lengths and number of clients. At each concurrency (for example 1, 8 and
+    32), run the same request set against each server after warm-up. Record
+    output tokens/s, P50/P95 TPOT, TTFT and accepted tokens per draft round.
+    Compare greedy outputs to target-only decoding on a small fixed prompt
+    set first. Run the replay regression on one 950DT device with
+    `pytest -q tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py`.
+
+    The following synthetic workload isolates decode under three client loads.
+    Run it against each server configuration, changing `RUN` for the second
+    run. Use the same prompt trace and cache warm-up policy for a separate
+    long-context comparison with production traffic.
+
+    ```bash
+    RUN=fixed  # use adaptive for the second run
+    for C in 1 8 32; do
+        vllm bench serve --backend vllm --model "$MODEL_PATH" --served-model-name dsv41 \
+            --dataset-name random --seed 23 --random-input-len 1024 --random-output-len 256 \
+            --ignore-eos --num-prompts 128 --num-warmups 16 --max-concurrency "$C" \
+            --percentile-metrics ttft,tpot,itl --metric-percentiles 50,95 \
+            --save-result --result-filename "950dt-${RUN}-c${C}.json"
+    done
+    ```
+
 === "A3 series"
 
     This configuration runs Prefill and Decode on one Atlas 800 A3 server. It
