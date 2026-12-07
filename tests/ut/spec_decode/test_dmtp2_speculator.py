@@ -32,6 +32,7 @@ def _build_speculator(*, num_speculative_steps: int, max_num_reqs: int = 4, top_
     """Construct without the real draft model / NPU wiring."""
 
     def fake_base_init(self, vllm_config, device):
+        self.vllm_config = vllm_config
         self.num_speculative_steps = num_speculative_steps
         self.num_query_per_req = 1 + num_speculative_steps
         self.max_num_reqs = max_num_reqs
@@ -164,8 +165,7 @@ def test_propose_t1_uses_pinned_prepare_prefill_inputs():
 
 
 def test_init_cudagraph_manager_forwards_requested_mode(monkeypatch):
-    """Only the DFlash2 pass is captured, so the requested graph mode reaches
-    the shared DFlash ACL-graph manager unchanged."""
+    """Residual drafts respect the graph mode selected by the base manager."""
     calls: list[CUDAGraphMode] = []
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",
@@ -173,12 +173,16 @@ def test_init_cudagraph_manager_forwards_requested_mode(monkeypatch):
     )
     speculator = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
 
+    speculator.model = SimpleNamespace(residual_export=True)
+    speculator.query_cudagraph_manager = SimpleNamespace(needs_capture=lambda: False)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert speculator.t1_graph is None
     assert calls == [CUDAGraphMode.FULL_DECODE_ONLY]
 
 
 def test_init_rejects_single_speculative_token():
     def fake_base_init(self, vllm_config, device):
+        self.vllm_config = vllm_config
         self.num_speculative_steps = 1
         self.num_query_per_req = 2
         self.max_num_reqs = 2

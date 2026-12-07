@@ -37,6 +37,9 @@ def init_speculator(
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     architectures = getattr(getattr(speculative_config, "draft_model_config", None), "architectures", None) or ()
+    # Residual attention reads the current page tables in Python during
+    # capture. Keep torch.compile off for that draft; its two MRV2 ACL
+    # managers record device operations independently of the compiler.
     if speculative_config.enforce_eager or "DFlash2T1ResidualDraftModel" in architectures:
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)

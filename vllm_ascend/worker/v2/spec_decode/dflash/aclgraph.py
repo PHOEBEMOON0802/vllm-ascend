@@ -5,6 +5,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
@@ -95,6 +96,10 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        if getattr(self, "device_only_query", False):
+            # DMTP residual attention reads its persistent page tables directly.
+            logger.info_once("ACL graph replay is active for the DMTP2 residual draft trunk.")
+            return super().run_fullgraph(desc)
         num_tokens = desc.num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
