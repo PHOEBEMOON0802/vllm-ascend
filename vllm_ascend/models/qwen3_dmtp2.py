@@ -125,8 +125,20 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         # Reserve enough pages for the oldest visible prefix even at the last
         # proposal slot. The exact window is applied at the anchor below.
         layer_config = copy(config)
+        # Absolute positions in the draft use the serving position space even
+        # when only a short sliding window is attended. Keep scaled RoPE's
+        # original frequency parameters; its cache may already include scaling.
+        max_model_len = vllm_config.model_config.max_model_len
+        rope_parameters = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        if rope_parameters.get("rope_type", rope_parameters.get("type", "default")) == "default":
+            layer_config.max_position_embeddings = max(config.max_position_embeddings, max_model_len)
         layer_config.dflash_config = dict(config.dflash_config, use_swa=True, swa_window_size=self.window + self.slots)
         super().__init__(vllm_config, config=layer_config, layer_idx=layer_idx, **kwargs)
+        cache_len = self.self_attn.rotary_emb.cos_sin_cache.shape[0]
+        if cache_len < max_model_len:
+            raise ValueError(
+                f"T1 residual draft RoPE cache has {cache_len} positions; serving requires {max_model_len}"
+            )
 
     def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         attention = self.self_attn

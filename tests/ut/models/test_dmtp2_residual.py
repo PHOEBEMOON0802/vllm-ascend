@@ -23,6 +23,58 @@ def test_exported_t1_conditioner_bfloat16():
     torch.testing.assert_close(module(e, h), expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("layout", ["interleaved", "padded", "head_first"])
+def test_window_gather_with_poisoned_null_page(layout):
+    torch.manual_seed(7)
+    page_size, heads, dim = 4, 2, 8
+    if layout == "head_first":
+        kp, vp = torch.randn(5, 2, heads, page_size, dim).unbind(1)
+        kp, vp = kp.transpose(1, 2), vp.transpose(1, 2)
+    else:
+        # A nonzero storage offset, interleaved K/V, and optional page padding.
+        storage = torch.randn(6, 3 if layout == "padded" else 2, page_size, heads, dim)
+        kp, vp = storage[1:, 0], storage[1:, 1]
+    kp[0].fill_(torch.nan)
+    vp[0].fill_(torch.nan)
+    table = torch.tensor([[3, 0, 4], [2, 1, 3]])
+    anchors = torch.tensor([10, 2])
+    window, slots = 9, 3
+    q = torch.randn(2, slots, 2 * heads, dim)
+    k, v = torch.randn(2, 2, slots, heads, dim)
+    actual = anchor_window_attention(q, k, v, anchors, kp, vp, table, window)
+    for i, anchor in enumerate(anchors.tolist()):
+        positions = torch.arange(max(0, anchor - window), anchor)
+        pages = table[i, positions // page_size]
+        lanes = positions[pages > 0] % page_size
+        pages = pages[pages > 0]
+        keys = torch.cat((kp[pages, lanes], k[i])).repeat_interleave(2, dim=1)
+        values = torch.cat((vp[pages, lanes], v[i])).repeat_interleave(2, dim=1)
+        scores = torch.einsum("qhd,khd->qhk", q[i], keys) / dim**0.5
+        expected = torch.einsum("qhk,khd->qhd", scores.softmax(dim=-1), values)
+        torch.testing.assert_close(actual[i], expected)
+    assert kp[0].isnan().all() and vp[0].isnan().all()
+
+
+@pytest.mark.parametrize("checkpoint_len, serving_len", [(16384, 135168), (262144, 135168)])
+def test_default_rope_covers_serving_positions(monkeypatch, checkpoint_len, serving_len):
+    def init_parent(self, vllm_config, *, config, layer_idx):
+        nn.Module.__init__(self)
+        assert config.rope_parameters == {"rope_type": "default", "rope_theta": 10000000}
+        cache = torch.empty(config.max_position_embeddings, 1)
+        self.self_attn = SimpleNamespace(rotary_emb=SimpleNamespace(cos_sin_cache=cache))
+
+    monkeypatch.setattr(qwen3_dmtp2.DFlash2Qwen3DecoderLayer, "__init__", init_parent)
+    config = SimpleNamespace(
+        max_position_embeddings=checkpoint_len,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000000},
+        dflash_config={"draft_layer_context_windows": [2048], "block_size": 8},
+    )
+    runtime = SimpleNamespace(model_config=SimpleNamespace(max_model_len=serving_len))
+    layer = T1ResidualDecoderLayer(runtime, config=config, layer_idx=0)
+    assert layer.self_attn.rotary_emb.cos_sin_cache.shape[0] == max(checkpoint_len, serving_len)
+    assert config.max_position_embeddings == checkpoint_len
+
+
 @pytest.mark.parametrize("window,anchors", [(3, [0, 3, 5]), (2048, [15, 2048, 2059])])
 def test_anchor_attention_against_dense_mask(window, anchors):
     torch.manual_seed(11)

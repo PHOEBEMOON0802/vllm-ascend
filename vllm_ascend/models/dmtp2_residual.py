@@ -11,6 +11,25 @@ from torch import nn
 from transformers.utils import cached_file
 
 
+def _gather_window_rows(cache: torch.Tensor, pages: torch.Tensor, lane: torch.Tensor) -> torch.Tensor:
+    """Gather token rows without making a contiguous copy of the full paged cache."""
+    num_pages, page_size, heads, dim = cache.shape
+    row_size = heads * dim
+    page_stride = cache.stride(0)
+    if cache.stride()[1:] == (row_size, dim, 1) and page_stride >= page_size * row_size and page_stride % row_size == 0:
+        # K/V can share interleaved or padded physical pages. Start at this
+        # component's storage offset and skip the gaps using the real page pitch.
+        pitch = page_stride // row_size
+        rows = cache.as_strided(
+            ((num_pages - 1) * pitch + page_size, heads, dim),
+            (row_size, dim, 1),
+        )
+        indices = (pages * pitch + lane).flatten()
+        return rows.index_select(0, indices).view(*pages.shape, heads, dim)
+    # Head-first caches transposed to token order need not have dense token rows.
+    return cache[pages, lane]
+
+
 def anchor_window_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -43,8 +62,12 @@ def anchor_window_attention(
         valid = (pos >= 0) & (columns < table.shape[1]) & (pages > 0)
         pages = pages.masked_fill(~valid, 0)
         lane = pos.remainder(page_size).long()
-        keys = torch.cat((key_pages[pages, lane], key[batch]), dim=1).transpose(1, 2)
-        values = torch.cat((value_pages[pages, lane], value[batch]), dim=1).transpose(1, 2)
+        invalid = ~valid[..., None, None]
+        # Page zero is a sentinel; masked K/V must be finite before SDPA.
+        context_keys = _gather_window_rows(key_pages, pages, lane).masked_fill_(invalid, 0)
+        context_values = _gather_window_rows(value_pages, pages, lane).masked_fill_(invalid, 0)
+        keys = torch.cat((context_keys, key[batch]), dim=1).transpose(1, 2)
+        values = torch.cat((context_values, value[batch]), dim=1).transpose(1, 2)
         # Fold the grouped query heads into the query length so KV is never repeated.
         grouped = query[batch].reshape(-1, slots, kv_heads, q_heads // kv_heads, dim)
         grouped = grouped.transpose(1, 2).flatten(2, 3)
