@@ -68,6 +68,13 @@ class AscendDMTPSpeculator(AscendDFlash2Speculator):
     _lmhead_tp_sample_draft_supported = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        # vLLM 0.34 excludes DFlash-based methods from successor hashing.
+        # Reusing a block with a different successor would corrupt native MTP KV.
+        if vllm_config.cache_config.enable_prefix_caching and not vllm_config.num_hash_lookahead_tokens:
+            raise ValueError(
+                "DMTP requires prefix hashes covering the next token. "
+                "Start this vLLM build with --no-enable-prefix-caching."
+            )
         super().__init__(vllm_config, device)
         if self.num_speculative_steps != DMTP_NUM_SPECULATIVE_TOKENS:
             raise ValueError("DMTP requires num_speculative_tokens=7.")
@@ -116,7 +123,7 @@ class AscendDMTPSpeculator(AscendDFlash2Speculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int],
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
         super().set_attn(
             model_state,
@@ -134,7 +141,8 @@ class AscendDMTPSpeculator(AscendDFlash2Speculator):
             self.vllm_config,
             self.device,
             active_layer_names=self.native_mtp.attn_layer_names,
-            kernel_block_sizes=kernel_block_sizes,
+            # vLLM 0.34 discovers kernel block sizes inside the backend.
+            **({} if kernel_block_sizes is None else {"kernel_block_sizes": kernel_block_sizes}),
         )
 
         initialize_kernel_block_table_buffers(
@@ -326,9 +334,10 @@ class AscendDMTPSpeculator(AscendDFlash2Speculator):
         # Slot s predicts the token at slot s; only slots 2..7 are scored.
         suffix = hidden.view(-1, DMTP_BLOCK_SIZE, self.hidden_size)[:num_reqs, _FIRST_DFLASH_SLOT:].contiguous()
         num_steps = DMTP_BLOCK_SIZE - _FIRST_DFLASH_SLOT
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            self.to_head_dtype(suffix.view(-1, self.hidden_size))
-        )
+        rows = suffix.view(-1, self.hidden_size)
+        # vLLM 0.34 uses the same dtype for the draft and shared LM head.
+        to_head_dtype = getattr(self, "to_head_dtype", None)
+        candidate_ids, unary_logits = self.model.compute_candidates(to_head_dtype(rows) if to_head_dtype else rows)
         candidate_ids = candidate_ids.view(num_reqs, num_steps, self.top_k)
         unary_logits = unary_logits.view_as(candidate_ids)
         t1 = self._t1[:num_reqs]

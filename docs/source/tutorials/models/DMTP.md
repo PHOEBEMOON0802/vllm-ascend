@@ -8,25 +8,35 @@ This branch ports [vLLM #71185](https://github.com/vllm-project/vllm/pull/71185)
 
 - Use unquantized BF16 text weights, seven proposals, greedy drafting, equal target and draft TP, and PP, DP, PCP and DCP of one. The target needs indexed safetensors with `mtp.*` weights. Keep the original checkpoint directories intact.
 - The main experiment uses [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) and [its linear-residual draft](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP). [Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) and [its SiLU draft](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP) are a separate comparison.
-- Prefix hashing includes the successor token. Keep prefix caching and async scheduling off for the main experiment. Validate them independently after establishing the baseline.
+- Disable prefix caching and async scheduling for the baseline. vLLM 0.34.0 excludes DFlash-based methods from successor hashing. DMTP refuses prefix caching when the resolved hash lookahead is zero because native MTP KV depends on the next token.
 - This is an experimental port. NPU graph replay, multi-rank execution, accuracy and throughput still require hardware validation. Only the trunk uses ACL Graph. No vision or expert-parallel workloads are covered by this reproduction.
 
 For the Qwen3.8 baseline use the [iter3634 revision](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP/tree/08b5b46dd6371caec248b784c269ea7786492ead) and [z-lab DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2). The DMTP conditioner has rank 256 and no activation. The five 2048-token windows override the full-attention layer labels. The GSM8K settings below follow the vLLM PR. The model card's temperature-1 results use a different workload and sampling policy.
 
 ## Environment preparation
 
-Use a matching Ascend development image with CANN and torch-npu configured. In a dedicated environment, install the vLLM commit pinned by this checkout. The DMTP code is included in the plugin. No cherry-pick into vLLM is needed. Retain the repository paths below or adjust them for your image.
+Use an Ascend development image with CANN, torch-npu and the existing vLLM installation (0.34.0 or the revision pinned by this checkout). Install only the plugin. It registers the DMTP method and model classes through the MRV2 custom speculator API. The image needs DFlash2 and custom method registration. The upstream DMTP package is optional.
 
 ```bash
 cd /vllm-workspace/vllm-ascend
-PIN=$(cat .github/vllm-main-verified.commit)
-git -C ../vllm fetch origin "$PIN"
-git -C ../vllm switch --detach "$PIN"
-VLLM_TARGET_DEVICE=empty python -m pip install -e ../vllm --no-build-isolation --no-deps
 python -m pip install -e . --no-build-isolation --no-deps
 git rev-parse HEAD
-git -C ../vllm rev-parse HEAD
-python -c 'import torch_npu, vllm, vllm_ascend; print(vllm.__file__, vllm_ascend.__file__)'
+export VLLM_USE_V2_MODEL_RUNNER=1
+python - <<'PY'
+import vllm
+import vllm_ascend
+from vllm.plugins import load_general_plugins
+
+print(vllm.__version__, vllm.__file__, vllm_ascend.__file__)
+load_general_plugins()
+from vllm.v1.worker.gpu.spec_decode.speculator_config import get_custom_speculator_config_class
+from vllm_ascend.worker.v2.spec_decode.dmtp.speculator import AscendDMTPSpeculator
+from vllm_ascend.models.qwen3_dmtp import DMTPQwen3ForCausalLM
+
+config = get_custom_speculator_config_class("dmtp")
+assert config is not None, "Check vllm-ascend installation and VLLM_PLUGINS"
+print(config.speculator_class, AscendDMTPSpeculator.__name__, DMTPQwen3ForCausalLM.__name__)
+PY
 ```
 
 ## Deployment

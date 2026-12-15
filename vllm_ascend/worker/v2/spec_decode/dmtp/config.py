@@ -82,7 +82,8 @@ class DMTPSpeculatorConfig(DFlash2SpeculatorConfig):
             raise ValueError("Ascend DMTP requires PP=1 and PCP=1.")
         if spec.draft_tensor_parallel_size not in (None, parallel.tensor_parallel_size):
             raise ValueError("Ascend DMTP shares target embeddings and requires matching target and draft TP.")
-        if spec.prefill_context_kv_only or spec.num_speculative_tokens_per_batch_size:
+        # vLLM 0.34 has no context-only prefill mode.
+        if getattr(spec, "prefill_context_kv_only", False) or spec.num_speculative_tokens_per_batch_size:
             raise ValueError("DMTP requires complete fixed-width proposals.")
         layout = draft.hf_config.dflash_config
         if "DFlash2T1LowRankResidualDraftModel" in draft.architectures:
