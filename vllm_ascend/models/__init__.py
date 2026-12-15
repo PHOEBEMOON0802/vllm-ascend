@@ -2,6 +2,18 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
+        registered_speculative_methods,
+    )
+
+    # Register in every plugin process, including CLI config validation.
+    # Let the core own the method when running with #71185 already applied.
+    if "dmtp" not in registered_speculative_methods():
+        register_speculative_method("dmtp", "vllm_ascend.worker.v2.spec_decode.dmtp.config.DMTPSpeculatorConfig")
+    for architecture in ("DFlash2T1ResidualDraftModel", "DFlash2T1LowRankResidualDraftModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_dmtp:DMTPQwen3ForCausalLM")
+
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
