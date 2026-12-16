@@ -66,8 +66,8 @@ def test_dmtp_window_capture_with_runtime_mode_none():
     not (os.getenv("DMTP_TARGET") and os.getenv("DMTP_DRAFT")),
     reason="Set DMTP_TARGET and DMTP_DRAFT to the verifier and the exported draft directory",
 )
-@pytest.mark.parametrize("attention_mode", ["anchor", "dflash"])
-def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode):
+@pytest.mark.parametrize("attention_mode,single", [("anchor", False), ("dflash", False), ("anchor", True)])
+def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
@@ -83,7 +83,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode):
             async_scheduling=False,
             disable_log_stats=False,
             enable_prefix_caching=False,
-            additional_config={"draft_attention_mode": attention_mode},
+            additional_config={"draft_attention_mode": attention_mode, "dmtp_single_graph": single},
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
                 "method": "dflash",
@@ -107,6 +107,9 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode):
             runs.append((ids, drafts, accepted))
         captured = capfd.readouterr()
         logs = captured.out + captured.err
-        for phase in ("DMTP2 T1", "the DMTP2 residual draft trunk"):
-            assert (f"ACL graph replay is active for {phase}." in logs) == (not eager), logs[-8000:]
+        combined = "ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph)."
+        assert (combined in logs) == (single and not eager), logs[-8000:]
+        if not single or eager:
+            for phase in ("DMTP2 T1", "the DMTP2 residual draft trunk"):
+                assert (f"ACL graph replay is active for {phase}." in logs) == (not eager), logs[-8000:]
     assert runs[0] == runs[1]

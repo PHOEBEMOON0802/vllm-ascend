@@ -18,6 +18,7 @@ from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import (
     DMTPDFlashGraphManager,
     DMTPFirstTokenGraphManager,
     DMTPResidualGraphManager,
+    DMTPSingleGraphManager,
 )
 from vllm_ascend.worker.v2.spec_decode.dmtp2.speculator import AscendDMTP2Speculator
 
@@ -262,3 +263,143 @@ def test_t1_capture_filters_layers_and_prepares_native_flash_plan(monkeypatch):
     assert fa.layer_names == ["trunk", "mtp"]
     fa.update_draft_decode_metadata.assert_called_once_with(native)
     other.update_draft_decode_metadata.assert_not_called()
+
+
+def test_single_graph_requires_exact_unclipped_captured_batch():
+    manager = object.__new__(DMTPSingleGraphManager)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_reqs=1, num_tokens=8)
+    manager.decode_query_len = 8
+    manager.dispatch = Mock(return_value=desc)
+    manager.graphs = {desc: object()}
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=8,
+        num_tokens_after_padding=8,
+        has_prefill=False,
+        num_scheduled_tokens=np.array([8]),
+        seq_lens_cpu_upper_bound=torch.tensor([1015]),
+    )
+    assert manager.match_decode(batch, 1024) is desc
+    for key, value in [
+        ("num_reqs", 0),
+        ("num_tokens_after_padding", 16),
+        ("has_prefill", True),
+        ("num_scheduled_tokens", np.array([7])),
+        ("seq_lens_cpu_upper_bound", torch.tensor([1016])),
+    ]:
+        changed = SimpleNamespace(**{**vars(batch), key: value})
+        assert manager.match_decode(changed, 1024) is None
+    manager.graphs.clear()
+    assert manager.match_decode(batch, 1024) is None
+
+
+def test_single_graph_capture_orders_t1_before_trunk(monkeypatch):
+    events = []
+    manager = object.__new__(DMTPSingleGraphManager)
+    manager.query = SimpleNamespace(input_ids=torch.zeros(8, dtype=torch.long))
+    manager.query_slots = torch.arange(8).view(1, 8)
+    native = SimpleNamespace(input_ids=torch.full((8,), 17))
+    t1 = torch.zeros(1, dtype=torch.long)
+    scratch = torch.zeros(8)
+    pages = torch.tensor([[4]])
+
+    class Spec:
+        input_buffers = native
+        kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer"])])
+        model = torch.nn.Identity()
+
+        def _capture_t1(self, n, size, metadata, slots, dp, mode):
+            assert self.input_buffers is native
+            events.append("t1")
+            t1.copy_(self.input_buffers.input_ids[:1] + scratch[0].long())
+
+        def _prepare_graph_forward(self, n, metadata):
+            events.append("kv")
+            assert self.input_buffers is manager.query
+            scratch.fill_(-1)
+            metadata["layer"].block_tables = pages
+
+        def _generate_draft(self, n, size, metadata, slots, dp, mode):
+            events.append("trunk")
+            assert metadata["layer"].slot_mapping.data_ptr() == manager.query_slots.data_ptr()
+            assert slots["layer"].data_ptr() == manager.query_slots.data_ptr()
+            self.input_buffers.input_ids[1] = t1[0] + metadata["layer"].block_tables[0, 0]
+
+    callbacks = []
+    monkeypatch.setattr(manager, "capture_t1", lambda spec, forward: callbacks.append(forward))
+    spec = Spec()
+    manager.capture_both(spec)
+    assert len(callbacks) == 1
+    for value in [1, 7]:
+        pages.fill_(value)
+        scratch.fill_(value)
+        callbacks[0](1, 8, {}, {}, None, CUDAGraphMode.FULL)
+        assert manager.query.input_ids[1].item() == 17 + 2 * value
+        assert native.input_ids[1].item() == 17
+    assert events == ["t1", "kv", "trunk"] * 2
+    assert spec.model is Spec.model and spec.input_buffers is native
+
+
+def test_single_graph_stages_separate_query_slots(monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dmtp2 import aclgraph as module
+
+    manager = object.__new__(DMTPSingleGraphManager)
+    manager.query = SimpleNamespace(input_ids=torch.zeros(8, dtype=torch.int32))
+    native_slots = torch.arange(16).view(2, 8)
+    manager.query_slots = torch.full_like(native_slots, -1)
+    spec = Mock()
+    spec.block_tables = SimpleNamespace(
+        slot_mappings=native_slots,
+        input_block_tables=[torch.zeros(1, 2)] * 2,
+        block_sizes=[128, 128],
+        cp_rank=0,
+        cp_interleave=1,
+    )
+    spec.draft_kv_cache_group_ids = [0, 1]
+    spec.attn_groups = [[SimpleNamespace()], [SimpleNamespace(kernel_block_stride=2, kernel_block_size=128)]]
+    spec._context_slot_mappings = torch.zeros(2, 8)
+    batch = SimpleNamespace(num_reqs=1)
+    seen = []
+
+    def prepare(query, slots, context, context_slots, *args, block_stride):
+        assert query is manager.query
+        seen.append(block_stride)
+        rejected = args[7]
+        slots.fill_(int(rejected[0]))
+        context_slots.copy_(slots)
+
+    monkeypatch.setattr(module, "prepare_dflash_inputs_triton", prepare)
+    for value in (3, 0):
+        rejected = torch.tensor([value])
+        manager.stage_trunk(spec, batch, None, [], None, rejected, None, None, None, None)
+        assert manager.query_slots.eq(value).all() and spec._context_slot_mappings.eq(value).all()
+        spec._prepare_graph_replay.assert_called_with(batch, 1, None, [], rejected, False)
+    assert seen == [None, 256, None, 256]
+    torch.testing.assert_close(native_slots, torch.arange(16).view(2, 8))
+
+
+@pytest.mark.parametrize("steps,hit", [(None, True), (7, True), (0, False), (3, False)])
+def test_single_graph_dispatch_does_not_run_trunk_twice(monkeypatch, steps, hit):
+    spec = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096))
+    spec.num_trunk_captures = spec.num_target_captures = 1
+    spec.num_speculative_steps = 7
+    spec.use_post_norm_t1 = True
+    spec.single_graph = Mock()
+    spec.draft_tokens = torch.arange(7).view(1, 7)
+    spec._propose_t1 = Mock()
+    parent = Mock()
+    monkeypatch.setattr(AscendDFlash2Speculator, "propose", parent)
+    batch = SimpleNamespace(num_reqs=1)
+    post = torch.ones(8, 2)
+    output = spec.propose(batch, {}, {}, post, [post], *([None] * 6), num_speculative_tokens=steps)
+    spec._propose_t1.assert_called_once()
+    if hit:
+        spec.single_graph.stage_trunk.assert_called_once()
+        assert spec._propose_t1.call_args.kwargs["single_desc"] is spec.single_graph.match_decode.return_value
+        parent.assert_not_called()
+        torch.testing.assert_close(output, spec.draft_tokens)
+    else:
+        spec.single_graph.stage_trunk.assert_not_called()
+        assert spec._propose_t1.call_args.kwargs["single_desc"] is None
+        parent.assert_called_once()

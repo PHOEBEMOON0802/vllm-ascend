@@ -45,6 +45,7 @@ from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import (
     DMTPDFlashGraphManager,
     DMTPFirstTokenGraphManager,
     DMTPResidualGraphManager,
+    DMTPSingleGraphManager,
 )
 
 
@@ -54,6 +55,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     _speculator_name = "DMTP2"
     uses_target_seq_lens_cpu_for_fia = True
     t1_graph: DMTPFirstTokenGraphManager | None = None
+    single_graph: DMTPSingleGraphManager | None = None
     use_dflash_attention = False
     use_post_norm_t1 = False
 
@@ -117,7 +119,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.t1_graph = None
-        mode = get_ascend_config().draft_attention_mode
+        self.single_graph = None
+        config = get_ascend_config()
+        mode = config.draft_attention_mode
         self.use_dflash_attention = mode == "dflash"
         logger.info_once("DMTP2 draft_attention_mode=%s", mode)
         if (
@@ -139,12 +143,20 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         names = set(self.model._mtp_attn_layer_names())
         if all(self.attn_backends.get(name) in (AscendAttentionBackend, AscendFlashAttentionBackend) for name in names):
             self.t1_graph = DMTPFirstTokenGraphManager(self, names)
+            if getattr(config, "dmtp_single_graph", False):
+                if self.use_dflash_attention or self.num_query_per_req != 8 or self._aux_staging is None:
+                    logger.info_once("DMTP2 single graph needs anchor attention, eight slots and staged trunk taps.")
+                else:
+                    self.single_graph = DMTPSingleGraphManager(self, names)
 
     def capture(self) -> None:
         if self.t1_graph is not None:
             self.mtp_last_token_indices.zero_()
             self.t1_graph.capture_t1(self)
         super().capture()
+        if self.single_graph is not None:
+            # Parent capture initialized the inert sample rows and context slots.
+            self.single_graph.capture_both(self)
 
     def _prepare_graph_forward(self, num_reqs, attn_metadata):
         if self.use_dflash_attention:
@@ -234,6 +246,8 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         num_rejected: torch.Tensor,
         last_sampled: torch.Tensor,
         next_prefill_tokens: torch.Tensor,
+        *,
+        single_desc: BatchExecutionDescriptor | None = None,
     ) -> None:
         """Run the frozen MTP block over the target batch.
 
@@ -262,7 +276,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         mtp_ids = self.input_buffers.input_ids[:num_tokens_padded]
         mtp_positions = self.input_buffers.positions[:num_tokens_padded]
 
-        graph_desc = self.t1_graph.match(input_batch) if self.t1_graph is not None else None
+        manager = self.t1_graph if single_desc is None else self.single_graph
+        graph_desc = single_desc
+        if graph_desc is None and manager is not None:
+            graph_desc = manager.match(input_batch)
         batch_desc = graph_desc or BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens_padded,
@@ -273,7 +290,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         # uniform 1+N one.
         self.draft_max_seq_len = self.max_model_len
         mtp_attn_metadata = None
-        if graph_desc is not None and not self.t1_graph.graphs[graph_desc].tasks:
+        if graph_desc is not None and manager is not None and not manager.graphs[graph_desc].tasks:
             # Device-only FA replans from live lengths inside the captured graph.
             # Refresh any manager-to-kernel page mapping before replay.
             self._map_kernel_block_tables()
@@ -298,7 +315,8 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         if graph_desc is not None:
             # The trunk repopulates this persistent buffer after T1 completes.
             self.hidden_states[:num_tokens_padded].copy_(last_hidden_states[:num_tokens_padded])
-            self.t1_graph.replay_t1(graph_desc, mtp_attn_metadata)
+            assert manager is not None
+            manager.replay_t1(graph_desc, mtp_attn_metadata)
             return
 
         mtp_slot_mappings = build_slot_mappings_by_layer(
@@ -397,6 +415,28 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             self.t1_tokens[:num_reqs] = self.parallel_drafting_token_id
             self.t1_hidden[:num_reqs].zero_()
         else:
+            single_desc = None
+            if (
+                self.single_graph is not None
+                and not dummy_run
+                and not is_profile
+                and num_speculative_tokens in (None, self.num_speculative_steps)
+                and mm_inputs is None
+            ):
+                single_desc = self.single_graph.match_decode(input_batch, self.max_model_len)
+                if single_desc is not None:
+                    self.single_graph.stage_trunk(
+                        self,
+                        input_batch,
+                        last_hidden_states,
+                        aux_hidden_states,
+                        num_sampled,
+                        num_rejected,
+                        last_sampled,
+                        next_prefill_tokens,
+                        temperature,
+                        seeds,
+                    )
             # Runs even when no drafts are needed this step: the MTP KV cache
             # must stay in sync with the accepted tokens.
             self._propose_t1(
@@ -408,7 +448,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
                 num_rejected,
                 last_sampled,
                 next_prefill_tokens,
+                single_desc=single_desc,
             )
+            if single_desc is not None:
+                return self.draft_tokens[:num_reqs]
         # DFlash caches only replay metadata. DMTP dispatch also needs the live
         # prefill flag and sequence bounds to reject clipped or mixed batches.
         self.input_batch = input_batch
