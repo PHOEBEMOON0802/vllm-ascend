@@ -10,18 +10,49 @@ from torch import nn
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.models import qwen3_dmtp2
-from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
+from vllm_ascend.models.dmtp2_residual import (
+    T1HiddenResidual,
+    anchor_window_attention,
+    target_mtp_weights,
+    uses_linear_t1,
+)
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dmtp2 import DMTP2Qwen3ForCausalLM, T1ResidualDecoderLayer
 
 
-def test_exported_t1_conditioner_bfloat16():
+@pytest.mark.parametrize("linear", [False, True])
+def test_exported_t1_conditioner_bfloat16(linear):
     torch.manual_seed(7)
-    module = T1HiddenResidual(2048, 256, 1e-6, torch.bfloat16)
+    module = T1HiddenResidual(2048, 256, 1e-6, torch.bfloat16, linear=linear)
     e, h = torch.randn(2, 4, 2048, dtype=torch.bfloat16)
     normed = F.rms_norm(h.float(), (2048,), eps=1e-6).to(h.dtype)
-    expected = e + F.linear(F.silu(F.linear(normed, module.down.weight)), module.up.weight)
+    down = F.linear(normed, module.down.weight)
+    expected = e + F.linear(down if linear else F.silu(down), module.up.weight)
     torch.testing.assert_close(module(e, h), expected, atol=0, rtol=0)
+    assert set(module.state_dict()) == {"down.weight", "up.weight"}
+
+
+def test_t1_export_conventions():
+    dc = {"mtp_hidden_only": True, "mtp_t1_residual": True}
+    config = SimpleNamespace(architectures=["DFlash2T1ResidualDraftModel"], dflash_config=dc)
+    assert not uses_linear_t1(config)
+    dc.update(
+        mtp_t1_residual_type="low_rank_linear",
+        mtp_prefix_activation="none",
+        mtp_t1_input_slot=1,
+        known_prefix_tokens=2,
+        mtp_prefix_injection="add_to_t1_input_embedding",
+        context_kv_boundary="strictly_before_anchor",
+    )
+    with pytest.raises(ValueError, match="legacy"):
+        uses_linear_t1(config)
+    config.architectures = ["DFlash2T1LowRankResidualDraftModel"]
+    assert uses_linear_t1(config)
+    with pytest.raises(ValueError, match="bidirectional"):
+        uses_linear_t1(SimpleNamespace(architectures=config.architectures, dflash_config=dict(dc, mtp_t1_input_slot=0)))
+    dc["mtp_prefix_activation"] = "silu"
+    with pytest.raises(ValueError, match="low_rank_linear"):
+        uses_linear_t1(config)
 
 
 @pytest.mark.parametrize("layout", ["interleaved", "padded", "head_first"])

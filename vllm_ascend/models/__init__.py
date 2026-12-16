@@ -100,7 +100,8 @@ def register_model():
         "DSpineDraftModel",
         "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",
     )
-    ModelRegistry.register_model("DFlash2T1ResidualDraftModel", "vllm_ascend.models.qwen3_dmtp2:DMTP2Qwen3ForCausalLM")
+    for architecture in ("DFlash2T1ResidualDraftModel", "DFlash2T1LowRankResidualDraftModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_dmtp2:DMTP2Qwen3ForCausalLM")
     ModelRegistry.register_model("DeepSeekMTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("GlmMoeDsaForCausalLM", "vllm_ascend.models.deepseek_mtp:AscendGlmMoeDsaForCausalLM")

@@ -79,17 +79,42 @@ def anchor_window_attention(
     return torch.cat(outputs)
 
 
+def uses_linear_t1(config) -> bool:
+    """Resolve the paired residual and native-MTP conventions of the two exports."""
+    dc = config.dflash_config
+    if not (dc.get("mtp_hidden_only") and dc.get("mtp_t1_residual")):
+        raise ValueError("Expected a hidden-only T1 residual draft")
+    kind = dc.get("mtp_t1_residual_type")
+    activation = dc.get("mtp_prefix_activation", "silu")
+    if config.architectures == ["DFlash2T1LowRankResidualDraftModel"]:
+        if kind != "low_rank_linear" or activation != "none":
+            raise ValueError("Linear DMTP requires low_rank_linear and mtp_prefix_activation='none'")
+        if (
+            dc.get("known_prefix_tokens") != 2
+            or dc.get("mtp_t1_input_slot") != 1
+            or dc.get("mtp_prefix_injection") != "add_to_t1_input_embedding"
+            or dc.get("context_kv_boundary") != "strictly_before_anchor"
+            or dc.get("block_attention", "bidirectional") != "bidirectional"
+        ):
+            raise ValueError("Linear DMTP requires a bidirectional [anchor, T1, masks] draft block")
+        return True
+    if config.architectures != ["DFlash2T1ResidualDraftModel"] or kind is not None or activation != "silu":
+        raise ValueError("Expected a legacy RMS/SiLU or a low_rank_linear DMTP draft")
+    return False
+
+
 class T1HiddenResidual(nn.Module):
-    def __init__(self, hidden_size: int, rank: int, eps: float, dtype: torch.dtype):
+    def __init__(self, hidden_size: int, rank: int, eps: float, dtype: torch.dtype, *, linear: bool = False):
         super().__init__()
         self.eps = eps
         self.down = nn.Linear(hidden_size, rank, bias=False, dtype=dtype)
+        self.act = nn.Identity() if linear else nn.SiLU()
         self.up = nn.Linear(rank, hidden_size, bias=False, dtype=dtype)
 
     def forward(self, token_embedding: torch.Tensor, mtp_hidden: torch.Tensor) -> torch.Tensor:
         hidden = mtp_hidden.float()
         hidden = hidden * torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + self.eps)
-        return token_embedding + self.up(nn.functional.silu(self.down(hidden.to(token_embedding.dtype))))
+        return token_embedding + self.up(self.act(self.down(hidden.to(token_embedding.dtype))))
 
 
 def target_mtp_weights(model: str, revision: str | None, cache_dir: str | None) -> Iterator[tuple[str, torch.Tensor]]:

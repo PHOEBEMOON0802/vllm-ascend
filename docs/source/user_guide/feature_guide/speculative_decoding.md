@@ -337,14 +337,21 @@ The checkpoint's architecture selects the DFlash variant.
 
 ##### Qwen3.6 DMTP
 
-Use the standalone `draft/` exported with architecture `DFlash2T1ResidualDraftModel` and its matching Qwen3.6 target. Both a newly trained draft and one initialized from DFlash or DFlash2 use this export format. The target supplies its native MTP weights, token embeddings, and full-vocabulary LM head. The native MTP predicts T1 from the final pre-norm target state. The draft uses its configured auxiliary layers and the T1 residual to propose the remaining tokens.
+Use the standalone `draft/` export and its matching Qwen3.6 target. The target supplies the native MTP weights, token embeddings and full-vocabulary LM head. Both exports use `method="dflash"`. The draft architecture selects the T1 inputs automatically.
+
+| Draft architecture | Native MTP input for target row i | T1 projection |
+| --- | --- | --- |
+| `DFlash2T1ResidualDraftModel` | Final pre-norm state, RoPE position i | RMS, down, SiLU, up |
+| `DFlash2T1LowRankResidualDraftModel` | Final post-norm state, RoPE position i+1 | RMS, down, up |
+
+Both paths consume token i+1 and write native KV at row i. The trunk uses the same configured auxiliary layers. Linear exports require `mtp_t1_residual_type="low_rank_linear"` and `mtp_prefix_activation="none"`. Keep prefix caching disabled on vLLM 0.34.0 because DFlash prefix hashes omit the next token needed by native MTP. Linear drafts reject unsafe prefix caching at startup.
 
 For an eight-slot export, run the target with seven speculative tokens. Set the paths to the complete target checkpoint (including its `mtp.*` tensors) and the exported draft directory.
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
 vllm serve /models/Qwen3.6-35B-A3B \
-  --tensor-parallel-size 2 \
+  --tensor-parallel-size 2 --no-enable-prefix-caching \
   --speculative-config '{"method":"dflash","model":"/models/run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy","enforce_eager":true}'
 ```
 

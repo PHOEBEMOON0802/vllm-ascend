@@ -48,7 +48,8 @@ def test_t1_replay_requires_exact_uniform_decode(lengths, prefill, padding, grap
     assert result is (desc if matches else None)
 
 
-def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch):
+@pytest.mark.parametrize("linear", [False, True])
+def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch, linear):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.set_forward_context", lambda *args, **kwargs: nullcontext()
     )
@@ -65,7 +66,8 @@ def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch):
 
     width = 8
     spec = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
-    spec.vllm_config = object()
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=width))
+    spec.use_post_norm_t1 = linear
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(width), positions=torch.arange(width))
     spec.model = SimpleNamespace(mtp_forward=mtp_forward, compute_t1_logits=lambda h: h)
     spec.mtp_last_token_indices = torch.tensor([1, 7])
@@ -77,11 +79,11 @@ def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch):
         rows.copy_(torch.tensor(last_rows))
         spec.hidden_states.copy_(torch.eye(width).roll(rotation, 1))
         spec.input_buffers.input_ids.add_(1)
+        positions = spec.input_buffers.positions.clone()
         spec._capture_t1(2, width, {}, {}, None, CUDAGraphMode.FULL)
-        expected = (
-            spec.hidden_states[rows]
-            + (spec.input_buffers.input_ids[rows] + spec.input_buffers.positions[rows])[:, None]
-        )
+        torch.testing.assert_close(spec.input_buffers.positions, positions)
+        expected_pos = (positions + int(linear)).clamp_max(width - 1)
+        expected = spec.hidden_states[rows] + (spec.input_buffers.input_ids[rows] + expected_pos[rows])[:, None]
         torch.testing.assert_close(spec.t1_hidden, expected)
         assert spec.t1_tokens.tolist() == [(r + rotation) % width for r in last_rows]
 

@@ -32,7 +32,12 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.utils import SWA_INT_MAX
-from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
+from vllm_ascend.models.dmtp2_residual import (
+    T1HiddenResidual,
+    anchor_window_attention,
+    target_mtp_weights,
+    uses_linear_t1,
+)
 from vllm_ascend.models.qwen3_dflash2 import (
     DFlash2Qwen3DecoderLayer,
     DFlash2Qwen3ForCausalLM,
@@ -295,14 +300,17 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
             prefix=prefix,
         )
         dc = self.config.dflash_config
-        if not (dc.get("mtp_hidden_only") and dc.get("mtp_t1_residual") and dc.get("mtp_t1_residual_type") is None):
-            raise ValueError("Expected a hidden-only RMS/SiLU T1 residual draft")
+        self.use_post_norm_t1 = uses_linear_t1(self.config)
         if dc["block_size"] != 1 + vllm_config.speculative_config.num_speculative_tokens:
             raise ValueError(f"Set num_speculative_tokens to {dc['block_size'] - 1} for this T1 residual draft")
         if self.config.hidden_norm_zero_centered_gamma:
             self.hidden_norm = GemmaRMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
         self.mtp_prefix_conditioner = T1HiddenResidual(
-            self.config.hidden_size, dc["mtp_prefix_rank"], dc["mtp_prefix_eps"], vllm_config.model_config.dtype
+            self.config.hidden_size,
+            dc["mtp_prefix_rank"],
+            dc["mtp_prefix_eps"],
+            vllm_config.model_config.dtype,
+            linear=self.use_post_norm_t1,
         )
 
     def _build_fused_kv_buffers(self):

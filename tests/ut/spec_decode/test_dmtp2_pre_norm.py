@@ -9,7 +9,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Sp
 from vllm_ascend.worker.v2.spec_decode.dmtp2.speculator import AscendDMTP2Speculator
 
 
-def build_speculator(monkeypatch, trunk_layers):
+def build_speculator(monkeypatch, trunk_layers, *, linear=False, prefix=False, lookahead=0):
     head, embedding = torch.nn.Linear(8, 13), torch.nn.Embedding(13, 8)
     target = SimpleNamespace(
         lm_head=head,
@@ -19,10 +19,13 @@ def build_speculator(monkeypatch, trunk_layers):
     draft = SimpleNamespace(
         config=SimpleNamespace(num_target_layers=40),
         lm_head=head,
-        model=SimpleNamespace(embed_tokens=embedding),
+        model=SimpleNamespace(embed_tokens=embedding, use_post_norm_t1=linear),
         mtp=SimpleNamespace(),
     )
     speculator = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
+    speculator.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix), num_hash_lookahead_tokens=lookahead
+    )
     hf = SimpleNamespace(dflash_config={"target_layer_ids": [i - 1 for i in trunk_layers]})
     speculator.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=hf))
     monkeypatch.setattr(AscendDFlash2Speculator, "load_draft_model", lambda *args: draft)
@@ -32,10 +35,11 @@ def build_speculator(monkeypatch, trunk_layers):
 
 @pytest.mark.parametrize("final_shared", [False, True])
 @pytest.mark.parametrize("dummy", [False, True])
-def test_capture_and_route_before_target_norm(monkeypatch, final_shared, dummy):
+@pytest.mark.parametrize("linear", [False, True])
+def test_capture_and_route_t1(monkeypatch, final_shared, dummy, linear):
     trunk_layers = (2, 7, 12, 17, 23, 28, 33, 40 if final_shared else 38)
-    speculator, target = build_speculator(monkeypatch, trunk_layers)
-    capture_layers = trunk_layers if final_shared else (*trunk_layers, 40)
+    speculator, target = build_speculator(monkeypatch, trunk_layers, linear=linear)
+    capture_layers = trunk_layers if linear or final_shared else (*trunk_layers, 40)
     target.set_aux_hidden_state_layers.assert_called_once_with(capture_layers)
 
     states = [torch.full((3, 8), float(i)) for i in capture_layers]
@@ -51,11 +55,18 @@ def test_capture_and_route_before_target_norm(monkeypatch, final_shared, dummy):
     if dummy:
         speculator._propose_t1.assert_not_called()
     else:
-        assert speculator._propose_t1.call_args.args[3] is states[-1]
+        assert speculator._propose_t1.call_args.args[3] is (post_norm if linear else states[-1])
     assert parent.call_args.args[3] is post_norm
     trunk = parent.call_args.args[4]
     assert len(trunk) == len(trunk_layers)
     assert all(t is s for t, s in zip(trunk, states, strict=False))
+
+
+def test_linear_prefix_cache_needs_successor_hash(monkeypatch):
+    with pytest.raises(ValueError, match="--no-enable-prefix-caching"):
+        build_speculator(monkeypatch, (2, 7), linear=True, prefix=True)
+    build_speculator(monkeypatch, (2, 7), linear=True, prefix=True, lookahead=1)
+    build_speculator(monkeypatch, (2, 7), prefix=True)
 
 
 @pytest.mark.parametrize("provided", [None, [], [torch.zeros(3, 8)] * 8])

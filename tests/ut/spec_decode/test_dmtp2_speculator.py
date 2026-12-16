@@ -109,7 +109,8 @@ def test_sample_buffers_select_slots_after_t1(num_speculative_steps):
     assert indices.numel() == num_reqs * (num_speculative_steps - 1)
 
 
-def test_propose_t1_uses_pinned_prepare_prefill_inputs():
+@pytest.mark.parametrize("linear", [False, True])
+def test_propose_t1_uses_pinned_prepare_prefill_inputs(linear):
     """_propose_t1 must not hand-roll the shift on whole-batch tensors.
 
     The earlier plain-tensor port broadcast ``next_token[req]`` (num_reqs)
@@ -119,6 +120,7 @@ def test_propose_t1_uses_pinned_prepare_prefill_inputs():
     speculator = _build_speculator(num_speculative_steps=3)
     num_reqs = 2
     num_tokens = 6
+    speculator.use_post_norm_t1 = linear
 
     speculator.input_buffers = SimpleNamespace(
         input_ids=torch.tensor([11, 99, 0, 21, 22, 66], dtype=torch.int64),
@@ -178,14 +180,20 @@ def test_propose_t1_uses_pinned_prepare_prefill_inputs():
     # The MTP forward reads the buffers the kernel wrote, not a batched shift.
     mtp_ids = speculator.model.mtp_forward.call_args.kwargs["input_ids"]
     assert torch.equal(mtp_ids, speculator.input_buffers.input_ids[:num_tokens])
+    positions = torch.tensor([0, 1, 2, 0, 1, 2])
+    torch.testing.assert_close(speculator.input_buffers.positions, positions)
+    torch.testing.assert_close(speculator.model.mtp_forward.call_args.kwargs["positions"], positions + int(linear))
 
 
 @pytest.mark.parametrize("is_profile", [False, True])
-def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
+@pytest.mark.parametrize("linear", [False, True])
+def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile, linear):
     spec = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
     spec.vllm_config = MagicMock()
     spec.num_trunk_captures = 1
-    spec.num_target_captures = 2
+    spec.use_post_norm_t1 = linear
+    spec.vllm_config.model_config.max_model_len = 4096
+    spec.num_target_captures = 1 if linear else 2
     spec.parallel_drafting_token_id = 1
     spec.t1_hidden = torch.full((3, 2), -1.0)
     spec.t1_tokens = torch.full((3,), -1)
@@ -221,8 +229,8 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
             batch,
             None,
             None,
-            trunk_hidden,
-            [trunk_hidden, final_hidden],
+            final_hidden if linear else trunk_hidden,
+            [trunk_hidden] if linear else [trunk_hidden, final_hidden],
             num_sampled=None,
             num_rejected=None,
             last_sampled=None,
@@ -246,7 +254,7 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
         inputs = spec.model.mtp_forward.call_args.kwargs
         torch.testing.assert_close(inputs["hidden_states"], final_hidden)
         torch.testing.assert_close(inputs["input_ids"], batch.input_ids)
-        torch.testing.assert_close(inputs["positions"], batch.positions)
+        torch.testing.assert_close(inputs["positions"], batch.positions + int(linear))
         spec.model.compute_t1_logits.assert_called_once()
         torch.testing.assert_close(spec.model.compute_t1_logits.call_args.args[0], expected_hidden)
     else:

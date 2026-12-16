@@ -55,6 +55,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     uses_target_seq_lens_cpu_for_fia = True
     t1_graph: DMTPFirstTokenGraphManager | None = None
     use_dflash_attention = False
+    use_post_norm_t1 = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -185,9 +186,17 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         if head is None or model.lm_head is not head:
             raise ValueError("Standalone T1 residual draft requires the target LM head")
 
-        # MRV2 has configured the target's auxiliary taps and built the
-        # draft FC for exactly those taps. Add the final decoder residual
-        # on the target only, before warmup / target graph capture.
+        self.use_post_norm_t1 = model.model.use_post_norm_t1
+        # vLLM 0.34 excludes DFlash from successor hashing. A different token
+        # after a cached prefix changes the native MTP KV of its last row.
+        if (
+            self.use_post_norm_t1
+            and self.vllm_config.cache_config.enable_prefix_caching
+            and not self.vllm_config.num_hash_lookahead_tokens
+        ):
+            raise ValueError("Linear DMTP requires successor-aware prefix hashes. Use --no-enable-prefix-caching.")
+        # The trunk FC always consumes exactly the configured taps. Only the
+        # legacy export needs an additional final pre-norm residual.
         trunk_layers = get_eagle3_aux_layers_from_config(self.speculative_config) or ()
         final_layer = model.config.num_target_layers
         if (
@@ -197,7 +206,14 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         ):
             raise ValueError(f"Invalid DMTP trunk capture layers {trunk_layers} for target depth {final_layer}")
         self.num_trunk_captures = len(trunk_layers)
-        capture_layers = trunk_layers if final_layer in trunk_layers else (*trunk_layers, final_layer)
+        capture_layers = trunk_layers
+        if not self.use_post_norm_t1 and final_layer not in trunk_layers:
+            capture_layers = (*trunk_layers, final_layer)
+        logger.info_once(
+            "DMTP2 T1 input=%s, trunk taps=%s",
+            "post-norm/position+1/linear" if self.use_post_norm_t1 else "pre-norm/position/SiLU",
+            trunk_layers,
+        )
         self.num_target_captures = len(capture_layers)
         target_model.set_aux_hidden_state_layers(capture_layers)
         # The MTP block embeds the shifted target tokens with the verifier's
@@ -312,6 +328,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     ) -> None:
         num_tokens = input_ids.shape[0]
         num_reqs = rows.shape[0]
+        # Shift only native RoPE inside the captured forward. KV slots stay
+        # at row i. Keep shared positions intact across warmup and replays.
+        if self.use_post_norm_t1:
+            positions = (positions + 1).clamp_max_(self.max_model_len - 1)
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -355,12 +375,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         if aux_hidden_states is None or len(aux_hidden_states) != self.num_target_captures:
-            raise ValueError(
-                f"Expected {self.num_target_captures} DMTP target captures including the final pre-norm residual"
-            )
-        # vLLM emits captures in decoder execution order. If the trunk
-        # already uses the final layer, both consumers share that tensor.
-        mtp_input = aux_hidden_states[-1]
+            raise ValueError(f"Expected {self.num_target_captures} DMTP target captures")
+        # The runner already applied the verifier's final norm. The legacy
+        # export instead reads the last capture in decoder execution order.
+        mtp_input = last_hidden_states if self.use_post_norm_t1 else aux_hidden_states[-1]
         aux_hidden_states = aux_hidden_states[: self.num_trunk_captures]
         if dummy_run and is_profile and skip_attn_for_dummy_run:
             # MRV2 profiles before KV allocation. Its synthetic target batch has
