@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+from collections import Counter
 from copy import copy
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
@@ -123,19 +125,26 @@ class DMTPFirstTokenGraphManager(DFlashCudaGraphManager):
                 progress_bar_desc=f"Capturing {self.phase} ACL graphs",
             )
 
-    def match(self, batch):
+    def _match_batch(self, batch):
         num_reqs, num_tokens = batch.num_reqs, batch.num_tokens
+        if not num_reqs:
+            return None, "empty"
+        if batch.has_prefill:
+            return None, "prefill_or_mixed"
+        if num_tokens != batch.num_tokens_after_padding:
+            return None, "padding"
         if (
-            batch.has_prefill
-            or num_tokens != batch.num_tokens_after_padding
-            or num_tokens != num_reqs * self.decode_query_len
+            num_tokens != num_reqs * self.decode_query_len
             or not (batch.num_scheduled_tokens[:num_reqs] == self.decode_query_len).all()
         ):
-            return None
+            return None, "nonuniform"
         desc = self.dispatch(num_reqs, num_tokens, self.decode_query_len, 0)
         if desc.cg_mode == CUDAGraphMode.FULL and desc.num_reqs == num_reqs and desc.num_tokens == num_tokens:
-            return desc
-        return None
+            return desc, "hit"
+        return None, "uncaptured"
+
+    def match(self, batch):
+        return self._match_batch(batch)[0]
 
     def replay_t1(self, desc, metadata):
         logger.info_once("ACL graph replay is active for %s.", self.phase)
@@ -166,15 +175,38 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         self.query = InputBuffers(speculator.max_num_reqs, speculator.max_num_tokens, speculator.device)
         self.query_slots = torch.full_like(speculator.block_tables.slot_mappings, -1)
 
+        # Exact decode has one dense verifier block per request. The native
+        # prepare step already resolved the global request mapping and bonus ID.
+        n, width = speculator.max_num_reqs, speculator.num_query_per_req
+        self.local_rows = torch.arange(n, device=speculator.device)
+        self.last_rows = (self.local_rows + 1) * width - 1
+        self.scheduled = np.full(n, width, dtype=np.int32)
+        self.sampled = torch.ones_like(self.local_rows)
+        self.greedy_temperature = torch.zeros_like(speculator.temperature)
+        self.greedy_seeds = torch.zeros_like(speculator.seeds)
+        self.dispatch_counts: Counter[str] = Counter()
+        self.total_batches = 0
+
+    def record_dispatch(self, reason):
+        self.dispatch_counts[reason] += 1
+        self.total_batches += 1
+        if self.total_batches == 1 or self.total_batches % 512 == 0:
+            logger.info(
+                "DMTP2 single graph hits=%d/%d (%.2f%%), batches=%s",
+                self.dispatch_counts["hit"],
+                self.total_batches,
+                100 * self.dispatch_counts["hit"] / self.total_batches,
+                dict(self.dispatch_counts),
+            )
+
     def match_decode(self, batch, max_model_len):
-        if not batch.num_reqs:
-            return None
-        desc = self.match(batch)
-        if desc is None or desc not in self.graphs:
-            return None
-        upper = int(batch.seq_lens_cpu_upper_bound[: batch.num_reqs].max())
-        if upper + self.decode_query_len >= max_model_len:
-            return None
+        desc, reason = self._match_batch(batch)
+        if desc is not None:
+            if desc not in self.graphs:
+                desc, reason = None, "uncaptured"
+            elif int(batch.seq_lens_cpu_upper_bound[: batch.num_reqs].max()) + self.decode_query_len >= max_model_len:
+                desc, reason = None, "length_limit"
+        self.record_dispatch(reason)
         return desc
 
     def capture_both(self, speculator):
@@ -182,9 +214,20 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         # Use a separate view so the ordinary graph managers keep their buffers.
         trunk = copy(speculator)
         trunk.input_buffers = self.query
+        # Capture with one valid last row per dummy request. Real replays
+        # overwrite these indices in prepare_prefill_inputs before entering.
+        speculator.mtp_last_token_indices.copy_(self.last_rows)
+        # Keep the precomputed tensor alive on the manager after the temporary
+        # capture view is released. ACL replay references its device address.
+        self.sample_rows = (
+            self.local_rows[:, None] * speculator.num_query_per_req
+            + torch.arange(2, speculator.num_query_per_req, device=speculator.device)
+        ).reshape(-1)
+        trunk._single_sample_rows = self.sample_rows
 
         def forward(num_reqs, num_tokens, metadata, slots, across_dp, mode):
             speculator._capture_t1(num_reqs, num_tokens, metadata, slots, across_dp, mode)
+            self._prepare_query(speculator, num_reqs, num_tokens)
             # Only after T1 has consumed the verifier rows may the context
             # projection overwrite hidden_states from the staged auxiliary taps.
             mappings = build_slot_mappings_by_layer(self.query_slots[:, :num_tokens], trunk.kv_cache_config)
@@ -197,11 +240,22 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         with model_capture_wrapper(trunk, False):
             self.capture_t1(speculator, forward=forward)
 
-    def stage_trunk(
-        self, spec, batch, last_hidden, aux, num_sampled, num_rejected, last_sampled, next_prefill, temperature, seeds
-    ):
-        # Reuse the Ascend DFlash input kernel. It recomputes the anchor,
-        # positions and physical slots after rejection for each KV group.
+    def _prepare_query(self, spec, num_reqs, num_tokens):
+        # Run inside capture. After rejection the shifted native IDs end at
+        # the bonus token, and only positions up to that row are valid.
+        native = spec.input_buffers
+        rows = spec.mtp_last_token_indices[:num_reqs]
+        rejected = self.last_rows[:num_reqs] - rows
+        bonus = native.input_ids.index_select(0, rows)
+        batch = SimpleNamespace(
+            num_reqs=num_reqs,
+            num_scheduled_tokens=self.scheduled,
+            query_start_loc=native.query_start_loc,
+            positions=native.positions,
+            idx_mapping=self.local_rows,
+        )
+        # DMTP is greedy-only. The walk only needs valid local request IDs.
+        # Exact captures never read padding beyond these active rows.
         tables = spec.block_tables
         for i, gid in enumerate(spec.draft_kv_cache_group_ids):
             group = spec.attn_groups[gid][0]
@@ -217,12 +271,12 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
                 spec.temperature,
                 spec.seeds,
                 batch,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill,
-                temperature,
-                seeds,
+                self.sampled,
+                rejected,
+                bonus,
+                bonus,
+                self.greedy_temperature,
+                self.greedy_seeds,
                 tables.input_block_tables[gid],
                 tables.block_sizes[gid],
                 tables.cp_rank,
@@ -231,11 +285,10 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
                 spec.parallel_drafting_token_id,
                 spec.num_query_per_req,
                 spec.num_speculative_steps,
-                spec.max_num_reqs,
-                spec.max_num_tokens,
+                num_reqs,
+                num_tokens,
                 spec.max_model_len,
                 spec.sample_from_anchor,
                 batch.num_reqs,
                 block_stride=stride * group.kernel_block_size if stride else None,
             )
-        spec._prepare_graph_replay(batch, batch.num_reqs, last_hidden, aux, num_rejected, False)

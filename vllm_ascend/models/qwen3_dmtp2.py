@@ -37,6 +37,7 @@ from vllm_ascend.models.dmtp2_residual import (
     anchor_window_attention,
     target_mtp_weights,
     uses_linear_t1,
+    uses_post_norm_t1,
 )
 from vllm_ascend.models.qwen3_dflash2 import (
     DFlash2Qwen3DecoderLayer,
@@ -300,7 +301,8 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
             prefix=prefix,
         )
         dc = self.config.dflash_config
-        self.use_post_norm_t1 = uses_linear_t1(self.config)
+        self.linear_t1 = uses_linear_t1(self.config)
+        self.use_post_norm_t1 = uses_post_norm_t1(self.config, linear=self.linear_t1)
         if dc["block_size"] != 1 + vllm_config.speculative_config.num_speculative_tokens:
             raise ValueError(f"Set num_speculative_tokens to {dc['block_size'] - 1} for this T1 residual draft")
         if self.config.hidden_norm_zero_centered_gamma:
@@ -310,7 +312,7 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
             dc["mtp_prefix_rank"],
             dc["mtp_prefix_eps"],
             vllm_config.model_config.dtype,
-            linear=self.use_post_norm_t1,
+            linear=self.linear_t1,
         )
 
     def _build_fused_kv_buffers(self):

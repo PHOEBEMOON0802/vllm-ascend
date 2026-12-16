@@ -15,6 +15,7 @@ from vllm_ascend.models.dmtp2_residual import (
     anchor_window_attention,
     target_mtp_weights,
     uses_linear_t1,
+    uses_post_norm_t1,
 )
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dmtp2 import DMTP2Qwen3ForCausalLM, T1ResidualDecoderLayer
@@ -36,6 +37,10 @@ def test_t1_export_conventions():
     dc = {"mtp_hidden_only": True, "mtp_t1_residual": True}
     config = SimpleNamespace(architectures=["DFlash2T1ResidualDraftModel"], dflash_config=dc)
     assert not uses_linear_t1(config)
+    assert not uses_post_norm_t1(config, linear=False)
+    dc["mtp_input_mode"] = "vllm"
+    assert uses_post_norm_t1(config, linear=False)
+    del dc["mtp_input_mode"]
     dc.update(
         mtp_t1_residual_type="low_rank_linear",
         mtp_prefix_activation="none",
@@ -48,6 +53,12 @@ def test_t1_export_conventions():
         uses_linear_t1(config)
     config.architectures = ["DFlash2T1LowRankResidualDraftModel"]
     assert uses_linear_t1(config)
+    assert uses_post_norm_t1(config, linear=True)
+    dc["mtp_input_mode"] = "legacy"
+    assert not uses_post_norm_t1(config, linear=True)
+    dc["mtp_input_mode"] = "auto"
+    with pytest.raises(ValueError, match="mtp_input_mode"):
+        uses_post_norm_t1(config, linear=True)
     with pytest.raises(ValueError, match="bidirectional"):
         uses_linear_t1(SimpleNamespace(architectures=config.architectures, dflash_config=dict(dc, mtp_t1_input_slot=0)))
     dc["mtp_prefix_activation"] = "silu"

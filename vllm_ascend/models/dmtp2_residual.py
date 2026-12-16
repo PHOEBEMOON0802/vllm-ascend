@@ -80,7 +80,7 @@ def anchor_window_attention(
 
 
 def uses_linear_t1(config) -> bool:
-    """Resolve the paired residual and native-MTP conventions of the two exports."""
+    """Validate the residual architecture independently of the native MTP input."""
     dc = config.dflash_config
     if not (dc.get("mtp_hidden_only") and dc.get("mtp_t1_residual")):
         raise ValueError("Expected a hidden-only T1 residual draft")
@@ -101,6 +101,14 @@ def uses_linear_t1(config) -> bool:
     if config.architectures != ["DFlash2T1ResidualDraftModel"] or kind is not None or activation != "silu":
         raise ValueError("Expected a legacy RMS/SiLU or a low_rank_linear DMTP draft")
     return False
+
+
+def uses_post_norm_t1(config, *, linear: bool) -> bool:
+    """Old exports imply their native input convention from the architecture."""
+    mode = config.dflash_config.get("mtp_input_mode", "vllm" if linear else "legacy")
+    if mode not in ("legacy", "vllm"):
+        raise ValueError(f"Unsupported DMTP mtp_input_mode={mode!r}")
+    return mode == "vllm"
 
 
 class T1HiddenResidual(nn.Module):

@@ -337,14 +337,16 @@ The checkpoint's architecture selects the DFlash variant.
 
 ##### Qwen3.6 DMTP
 
-Use the standalone `draft/` export and its matching Qwen3.6 target. The target supplies the native MTP weights, token embeddings and full-vocabulary LM head. Both exports use `method="dflash"`. The draft architecture selects the T1 inputs automatically.
+Use the standalone `draft/` export and its matching Qwen3.6 target. The target supplies the native MTP weights, token embeddings and full-vocabulary LM head. Both exports use `method="dflash"`. The architecture selects the residual projection. The table gives the default native inputs for older exports.
 
 | Draft architecture | Native MTP input for target row i | T1 projection |
 | --- | --- | --- |
 | `DFlash2T1ResidualDraftModel` | Final pre-norm state, RoPE position i | RMS, down, SiLU, up |
 | `DFlash2T1LowRankResidualDraftModel` | Final post-norm state, RoPE position i+1 | RMS, down, up |
 
-Both paths consume token i+1 and write native KV at row i. The trunk uses the same configured auxiliary layers. Linear exports require `mtp_t1_residual_type="low_rank_linear"` and `mtp_prefix_activation="none"`. Keep prefix caching disabled on vLLM 0.34.0 because DFlash prefix hashes omit the next token needed by native MTP. Linear drafts reject unsafe prefix caching at startup.
+New exports can set `dflash_config.mtp_input_mode` independently of the projection. Use `vllm` for post-norm at i+1 or `legacy` for pre-norm at i. For example, a post-norm SiLU run uses `DFlash2T1ResidualDraftModel` with `mtp_input_mode="vllm"` and `mtp_prefix_activation="silu"`. Match the training configuration. The worker logs both choices at startup.
+
+Both paths consume token i+1 and write native KV at row i. The trunk uses the same configured auxiliary layers. Linear exports require `mtp_t1_residual_type="low_rank_linear"` and `mtp_prefix_activation="none"`. Keep prefix caching disabled on vLLM 0.34.0 because DFlash prefix hashes omit the next token needed by native MTP. Linear and post-norm drafts reject unsafe prefix caching at startup.
 
 For an eight-slot export, run the target with seven speculative tokens. Set the paths to the complete target checkpoint (including its `mtp.*` tensors) and the exported draft directory.
 
@@ -359,9 +361,9 @@ To capture the native MTP and residual draft in separate ACL graphs, set `"enfor
 
 Use a single pipeline and data-parallel rank, PCP=DCP=1, and an unquantized LM head and draft KV cache. To compare acceptance across checkpoints, send the same prompts with `temperature=0` and compare the per-position acceptance reported by the server.
 
-For experimental single-graph decode, add `--additional-config '{"draft_attention_mode":"anchor","dmtp_single_graph":true}'` to the graph-enabled command. The default is `false`. This captures an additional set of graphs, so allow for extra startup time and device memory. Each eligible replay runs native MTP, T1 selection, context projection, the anchor trunk and selector walk in order. Input preparation and live FIA parameter updates remain outside the graph. Native rows and query rows use different buffers to prevent KV slot aliasing. Check the worker log for `ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph).`
+For experimental single-graph decode, add `--additional-config '{"draft_attention_mode":"anchor","dmtp_single_graph":true}'` to the graph-enabled command. The default is `false`. This captures an additional set of graphs, so allow for extra startup time and device memory. Each eligible replay runs native MTP, T1 selection, context projection, the anchor trunk and selector walk in order. After T1, the captured DFlash input kernel rebuilds the query and KV slots from the last accepted verifier rows and shifted native tokens. Native input preparation, auxiliary staging and live FIA parameter updates remain outside the graph. Native rows and query rows use different buffers to prevent KV slot aliasing. Check the worker log for `ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph).`
 
-Only exact, unpadded eight-row decode batches within the sequence limit use this path. Prefill, mixed or clipped batches, missing graph sizes and standard DFlash attention keep their existing dispatch. Compare identical prompts with the switch off and on. Check per-position acceptance and peak memory alongside latency.
+Only exact, unpadded eight-row decode batches within the sequence limit use this path. Prefill, mixed or clipped batches, missing graph sizes and standard DFlash attention keep their existing dispatch. The worker logs cumulative `DMTP2 single graph hits` on the first batch and every 512 batches, counting real proposal calls including prefill and excluding dummy runs and profiling. The counters distinguish mixed or prefill batches, padding, nonuniform blocks, missing captures, length limits, step-count changes and multimodal inputs. Compare identical prompts with the switch off and on. Check per-position acceptance and peak memory alongside latency.
 
 To compare attention modes on the same residual draft, set `DMTP_ATTENTION=dflash` in your launch shell and add this argument to the command above. Merge the key into your existing JSON if you already pass `--additional-config`.
 

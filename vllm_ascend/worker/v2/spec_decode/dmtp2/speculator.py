@@ -58,6 +58,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     single_graph: DMTPSingleGraphManager | None = None
     use_dflash_attention = False
     use_post_norm_t1 = False
+    _single_sample_rows: torch.Tensor | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -202,13 +203,13 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         # vLLM 0.34 excludes DFlash from successor hashing. A different token
         # after a cached prefix changes the native MTP KV of its last row.
         if (
-            self.use_post_norm_t1
+            (self.use_post_norm_t1 or model.model.linear_t1)
             and self.vllm_config.cache_config.enable_prefix_caching
             and not self.vllm_config.num_hash_lookahead_tokens
         ):
-            raise ValueError("Linear DMTP requires successor-aware prefix hashes. Use --no-enable-prefix-caching.")
+            raise ValueError("DMTP requires successor-aware prefix hashes. Use --no-enable-prefix-caching.")
         # The trunk FC always consumes exactly the configured taps. Only the
-        # legacy export needs an additional final pre-norm residual.
+        # pre-norm input needs an additional final pre-norm residual.
         trunk_layers = get_eagle3_aux_layers_from_config(self.speculative_config) or ()
         final_layer = model.config.num_target_layers
         if (
@@ -222,8 +223,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         if not self.use_post_norm_t1 and final_layer not in trunk_layers:
             capture_layers = (*trunk_layers, final_layer)
         logger.info_once(
-            "DMTP2 T1 input=%s, trunk taps=%s",
-            "post-norm/position+1/linear" if self.use_post_norm_t1 else "pre-norm/position/SiLU",
+            "DMTP2 T1 input=%s, residual=%s, trunk taps=%s",
+            "post-norm/position+1" if self.use_post_norm_t1 else "pre-norm/position",
+            "linear" if model.model.linear_t1 else "SiLU",
             trunk_layers,
         )
         self.num_target_captures = len(capture_layers)
@@ -416,26 +418,18 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             self.t1_hidden[:num_reqs].zero_()
         else:
             single_desc = None
-            if (
-                self.single_graph is not None
-                and not dummy_run
-                and not is_profile
-                and num_speculative_tokens in (None, self.num_speculative_steps)
-                and mm_inputs is None
-            ):
-                single_desc = self.single_graph.match_decode(input_batch, self.max_model_len)
+            if self.single_graph is not None and not dummy_run and not is_profile:
+                if num_speculative_tokens not in (None, self.num_speculative_steps):
+                    self.single_graph.record_dispatch("step_count")
+                elif mm_inputs is not None:
+                    self.single_graph.record_dispatch("multimodal")
+                else:
+                    single_desc = self.single_graph.match_decode(input_batch, self.max_model_len)
                 if single_desc is not None:
-                    self.single_graph.stage_trunk(
-                        self,
-                        input_batch,
-                        last_hidden_states,
-                        aux_hidden_states,
-                        num_sampled,
-                        num_rejected,
-                        last_sampled,
-                        next_prefill_tokens,
-                        temperature,
-                        seeds,
+                    # Exact batches fit entirely in the capture. Stage only the
+                    # auxiliary taps here, leaving the native input buffers live.
+                    self._store_hidden_states(
+                        input_batch.num_tokens, last_hidden_states, aux_hidden_states, input_batch.num_tokens
                     )
             # Runs even when no drafts are needed this step: the MTP KV cache
             # must stay in sync with the accepted tokens.
@@ -485,6 +479,15 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         externally proposed T1), so the first entry of every request is
         dropped -- the pinned kernel has no ``first_draft_offset`` switch.
         """
+        if self._single_sample_rows is not None:
+            # Exact greedy blocks always walk slots 2..N. Avoid arange and
+            # three indexed gathers at replay, keeping the live positions.
+            count = num_reqs * self.num_speculative_steps
+            return (
+                self._single_sample_rows[: num_reqs * self.num_sample_steps],
+                self.sample_pos[:count].view(num_reqs, -1)[:, 1:].reshape(-1),
+                self.sample_idx_mapping[:count].view(num_reqs, -1)[:, 1:].reshape(-1),
+            )
         base = torch.arange(num_reqs, device=self.device) * self.num_speculative_steps
         src = (base[:, None] + torch.arange(1, self.num_speculative_steps, device=self.device)[None, :]).reshape(-1)
         return (
