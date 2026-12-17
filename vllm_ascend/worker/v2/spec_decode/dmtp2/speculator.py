@@ -148,7 +148,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
                 if self.use_dflash_attention or self.num_query_per_req != 8 or self._aux_staging is None:
                     logger.info_once("DMTP2 single graph needs anchor attention, eight slots and staged trunk taps.")
                 else:
-                    self.single_graph = DMTPSingleGraphManager(self, names)
+                    self.single_graph = DMTPSingleGraphManager(
+                        self, names, overlap_context=config.multistream_overlap_draft_context
+                    )
 
     def capture(self) -> None:
         if self.t1_graph is not None:
@@ -162,9 +164,17 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     def _prepare_graph_forward(self, num_reqs, attn_metadata):
         if self.use_dflash_attention:
             return super()._prepare_graph_forward(num_reqs, attn_metadata)
+        self._prepare_anchor_context(num_reqs)
+        self._map_anchor_tables(num_reqs, attn_metadata)
+
+    def _prepare_anchor_context(self, num_reqs):
         # Keep upstream's hidden fusion, rejection-adjusted anchor and context
         # KV stores. Residual attention does not consume its FIA/FA query plan.
         super()._prepare_graph_forward(num_reqs, None)
+
+    def _map_anchor_tables(self, num_reqs, attn_metadata):
+        # Page-table scratch can also be used by native attention. Refresh it
+        # on the main stream only after the native pass has finished.
         for groups in self.attn_groups:
             for group in groups:
                 table = self.block_tables.input_block_tables[group.kv_cache_group_id][:num_reqs]

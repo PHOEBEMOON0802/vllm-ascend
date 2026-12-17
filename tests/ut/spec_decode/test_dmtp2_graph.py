@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -302,14 +302,25 @@ def test_single_graph_requires_exact_unclipped_captured_batch():
     )
 
 
-def test_single_graph_capture_orders_t1_before_trunk(monkeypatch):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_single_graph_capture_orders_t1_before_trunk(monkeypatch, overlap):
     events = []
-    manager = object.__new__(DMTPSingleGraphManager)
-    manager.query = SimpleNamespace(input_ids=torch.zeros(8, dtype=torch.long))
-    manager.query_slots = torch.arange(8).view(1, 8)
-    manager.local_rows = torch.arange(1)
-    manager.last_rows = torch.tensor([7])
-    manager._prepare_query = lambda *_: events.append("query")
+    main = SimpleNamespace(wait_stream=lambda other: events.append("join" if other is side else "bad"))
+    side = SimpleNamespace(wait_stream=lambda other: events.append("fork" if other is main else "bad"))
+    active = main
+
+    @contextmanager
+    def use_stream(stream):
+        nonlocal active
+        active = stream
+        try:
+            yield
+        finally:
+            active = main
+
+    npu = SimpleNamespace(current_stream=lambda: active, Stream=Mock(return_value=side), stream=use_stream)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setattr(DMTPFirstTokenGraphManager, "__init__", lambda *_: None)
     native = SimpleNamespace(input_ids=torch.full((8,), 17))
     t1 = torch.zeros(1, dtype=torch.long)
     scratch = torch.zeros(8)
@@ -318,20 +329,31 @@ def test_single_graph_capture_orders_t1_before_trunk(monkeypatch):
     class Spec:
         input_buffers = native
         device = torch.device("cpu")
-        num_query_per_req = 8
+        num_query_per_req = max_num_tokens = 8
+        max_num_reqs = 1
+        block_tables = SimpleNamespace(slot_mappings=torch.arange(8).view(1, 8))
+        hidden_states = scratch
+        temperature = torch.zeros(1)
+        seeds = torch.zeros(1, dtype=torch.long)
         mtp_last_token_indices = torch.zeros(1, dtype=torch.long)
         kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer"])])
         model = torch.nn.Identity()
 
         def _capture_t1(self, n, size, metadata, slots, dp, mode):
-            assert self.input_buffers is native
+            assert self.input_buffers is native and active is main
             events.append("t1")
-            t1.copy_(self.input_buffers.input_ids[:1] + scratch[0].long())
+            t1.copy_(self.input_buffers.input_ids[:1] + self.hidden_states[0].long())
 
-        def _prepare_graph_forward(self, n, metadata):
+        def _prepare_anchor_context(self, n):
             events.append("kv")
+            assert active is (side if overlap else main)
             assert self.input_buffers is manager.query
-            scratch.fill_(-1)
+            assert (self.hidden_states.data_ptr() != scratch.data_ptr()) == overlap
+            self.hidden_states.fill_(-1)
+
+        def _map_anchor_tables(self, n, metadata):
+            assert active is main
+            events.append("pages")
             metadata["layer"].block_tables = pages
 
         def _generate_draft(self, n, size, metadata, slots, dp, mode):
@@ -341,8 +363,10 @@ def test_single_graph_capture_orders_t1_before_trunk(monkeypatch):
             self.input_buffers.input_ids[1] = t1[0] + metadata["layer"].block_tables[0, 0]
 
     callbacks = []
-    monkeypatch.setattr(manager, "capture_t1", lambda spec, forward: callbacks.append(forward))
     spec = Spec()
+    manager = DMTPSingleGraphManager(spec, {"mtp"}, overlap_context=overlap)
+    manager._prepare_query = lambda *_: events.append("query")
+    monkeypatch.setattr(manager, "capture_t1", lambda spec, forward: callbacks.append(forward))
     manager.capture_both(spec)
     assert len(callbacks) == 1
     for value in [1, 7]:
@@ -351,7 +375,16 @@ def test_single_graph_capture_orders_t1_before_trunk(monkeypatch):
         callbacks[0](1, 8, {}, {}, None, CUDAGraphMode.FULL)
         assert manager.query.input_ids[1].item() == 17 + 2 * value
         assert native.input_ids[1].item() == 17
-    assert events == ["t1", "query", "kv", "trunk"] * 2
+        if overlap:
+            assert scratch.eq(value).all()
+    order = ["fork", "query", "kv", "t1", "join"] if overlap else ["t1", "query", "kv"]
+    assert events == (order + ["pages", "trunk"]) * 2
+    assert npu.Stream.call_count == int(overlap)
+    if overlap:
+        spec._capture_t1 = Mock(side_effect=RuntimeError("capture failed"))
+        with pytest.raises(RuntimeError, match="capture failed"):
+            callbacks[0](1, 8, {}, {}, None, CUDAGraphMode.FULL)
+        assert events[-1] == "join" and active is main
     torch.testing.assert_close(manager.sample_rows, torch.arange(2, 8))
     # Greedy walk uses exactly the same slots and live position keys as dual replay.
     draft = object.__new__(AscendDMTP2Speculator)

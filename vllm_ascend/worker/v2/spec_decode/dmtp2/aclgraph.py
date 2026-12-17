@@ -168,7 +168,7 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
 
     phase = "DMTP2 T1 + anchor trunk (single graph)"
 
-    def __init__(self, speculator, layer_names):
+    def __init__(self, speculator, layer_names, *, overlap_context=False):
         super().__init__(speculator, layer_names)
         # The normal path overwrites the native inputs *after* replay. Here
         # both sets must be live before the same replay, including KV slots.
@@ -186,6 +186,15 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         self.greedy_seeds = torch.zeros_like(speculator.seeds)
         self.dispatch_counts: Counter[str] = Counter()
         self.total_batches = 0
+
+        # Keep both resources alive for every captured size. The serial path
+        # reuses the native hidden buffer after T1 and needs neither resource.
+        self.context_stream = None
+        self.context_hidden = None
+        if overlap_context:
+            self.context_stream = torch.npu.Stream(device=speculator.device)
+            self.context_hidden = torch.empty_like(speculator.hidden_states[: n * width])
+        logger.info_once("DMTP2 single graph multistream_overlap_draft_context=%s", overlap_context)
 
     def record_dispatch(self, reason):
         self.dispatch_counts[reason] += 1
@@ -210,10 +219,12 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         return desc
 
     def capture_both(self, speculator):
-        # The two forwards share parameters, T1 outputs and context scratch.
+        # The two forwards share parameters and T1 outputs.
         # Use a separate view so the ordinary graph managers keep their buffers.
         trunk = copy(speculator)
         trunk.input_buffers = self.query
+        if self.context_hidden is not None:
+            trunk.hidden_states = self.context_hidden
         # Capture with one valid last row per dummy request. Real replays
         # overwrite these indices in prepare_prefill_inputs before entering.
         speculator.mtp_last_token_indices.copy_(self.last_rows)
@@ -225,16 +236,33 @@ class DMTPSingleGraphManager(DMTPFirstTokenGraphManager):
         ).reshape(-1)
         trunk._single_sample_rows = self.sample_rows
 
-        def forward(num_reqs, num_tokens, metadata, slots, across_dp, mode):
-            speculator._capture_t1(num_reqs, num_tokens, metadata, slots, across_dp, mode)
+        def prepare_context(num_reqs, num_tokens):
+            # Only the shifted native inputs and staged target taps are needed.
+            # T1 is injected later by _generate_draft on the main stream.
             self._prepare_query(speculator, num_reqs, num_tokens)
-            # Only after T1 has consumed the verifier rows may the context
-            # projection overwrite hidden_states from the staged auxiliary taps.
+            trunk._prepare_anchor_context(num_reqs)
+
+        def forward(num_reqs, num_tokens, metadata, slots, across_dp, mode):
+            side = self.context_stream
+            if side is None:
+                speculator._capture_t1(num_reqs, num_tokens, metadata, slots, across_dp, mode)
+                prepare_context(num_reqs, num_tokens)
+            else:
+                # Fork after staging, before native MTP. All cross-stream inputs
+                # and outputs are persistent; projection temporaries stay local.
+                main = torch.npu.current_stream()
+                side.wait_stream(main)
+                try:
+                    with torch.npu.stream(side):
+                        prepare_context(num_reqs, num_tokens)
+                    speculator._capture_t1(num_reqs, num_tokens, metadata, slots, across_dp, mode)
+                finally:
+                    # Join inside capture before consuming query slots or KV.
+                    main.wait_stream(side)
+
             mappings = build_slot_mappings_by_layer(self.query_slots[:, :num_tokens], trunk.kv_cache_config)
-            # Anchor attention only consumes slot_mapping and block_tables.
-            # _prepare_graph_forward maps the live tables in the captured graph.
             query_metadata = {name: SimpleNamespace(slot_mapping=slot) for name, slot in mappings.items()}
-            trunk._prepare_graph_forward(num_reqs, query_metadata)
+            trunk._map_anchor_tables(num_reqs, query_metadata)
             trunk._generate_draft(num_reqs, num_tokens, query_metadata, mappings, across_dp, mode)
 
         with model_capture_wrapper(trunk, False):

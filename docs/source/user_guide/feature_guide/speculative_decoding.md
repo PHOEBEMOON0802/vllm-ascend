@@ -363,7 +363,21 @@ To capture the native MTP and residual draft in separate ACL graphs, set `"enfor
 
 Use a single pipeline and data-parallel rank, PCP=DCP=1, and an unquantized LM head and draft KV cache. To compare acceptance across checkpoints, send the same prompts with `temperature=0` and compare the per-position acceptance reported by the server.
 
-For experimental single-graph decode, add `--additional-config '{"draft_attention_mode":"anchor","dmtp_single_graph":true}'` to the graph-enabled command. The default is `false`. This captures an additional set of graphs, so allow for extra startup time and device memory. Each eligible replay runs native MTP, T1 selection, context projection, the anchor trunk and selector walk in order. After T1, the captured DFlash input kernel rebuilds the query and KV slots from the last accepted verifier rows and shifted native tokens. Native input preparation, auxiliary staging and live FIA parameter updates remain outside the graph. Native rows and query rows use different buffers to prevent KV slot aliasing. Check the worker log for `ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph).`
+For experimental single-graph decode, add `--additional-config '{"draft_attention_mode":"anchor","dmtp_single_graph":true}'` to the graph-enabled command. The default is `false`. This captures an additional set of graphs, so allow for extra startup time and device memory. By default each eligible replay runs native MTP, T1 selection, context projection, the anchor trunk and selector walk in order. In this serial mode, after T1, the captured DFlash input kernel rebuilds the query and KV slots from the last accepted verifier rows and shifted native tokens. Native input preparation, auxiliary staging and live FIA parameter updates remain outside the graph. Native rows and query rows use different buffers to prevent KV slot aliasing. Check the worker log for `ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph).`
+
+To test concurrent context KV projection, merge these settings into the existing `--additional-config` and restart the engine.
+
+```json
+{
+  "draft_attention_mode": "anchor",
+  "dmtp_single_graph": true,
+  "multistream_overlap_draft_context": true
+}
+```
+
+The main stream runs native MTP, the LM head and argmax. A separate stream builds the query, combines the staged auxiliary states, projects context KV and writes the draft cache. The streams join before page-table updates and the anchor trunk. The extra hidden-state buffer holds at most eight rows per configured request and is shared by all capture sizes. The switch has no effect on eager execution, separate graphs or standard DFlash attention.
+
+For a serial baseline, change only `multistream_overlap_draft_context` to `false`. Check for `DMTP2 single graph multistream_overlap_draft_context=True` and the single-graph replay log in the parallel run. Compare the same prompts, APC state and capture sizes. Check token IDs, per-position acceptance and graph hits before comparing latency. In a device trace, verify that context projection kernels overlap native MTP kernels in time. Different stream IDs alone do not establish overlap or speedup.
 
 Only exact, unpadded eight-row decode batches within the sequence limit use this path. Prefill, mixed or clipped batches, missing graph sizes and standard DFlash attention keep their existing dispatch. The worker logs cumulative `DMTP2 single graph hits` on the first batch and every 512 batches, counting real proposal calls including prefill and excluding dummy runs and profiling. The counters distinguish mixed or prefill batches, padding, nonuniform blocks, missing captures, length limits, step-count changes and multimodal inputs. Compare identical prompts with the switch off and on. Check per-position acceptance and peak memory alongside latency.
 

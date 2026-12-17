@@ -76,7 +76,10 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
     runs = []
-    for eager in (True, False):
+    modes = [(True, False), (False, False)]
+    if single:
+        modes.append((False, True))
+    for eager, overlap in modes:
         with VllmRunner(
             os.environ["DMTP_TARGET"],
             tensor_parallel_size=int(os.getenv("DMTP_TP", "1")),
@@ -87,7 +90,11 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
             async_scheduling=False,
             disable_log_stats=False,
             enable_prefix_caching=apc,
-            additional_config={"draft_attention_mode": attention_mode, "dmtp_single_graph": single},
+            additional_config={
+                "draft_attention_mode": attention_mode,
+                "dmtp_single_graph": single,
+                "multistream_overlap_draft_context": overlap,
+            },
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
                 "method": "dflash",
@@ -116,10 +123,13 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
         logs = captured.out + captured.err
         combined = "ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph)."
         assert (combined in logs) == (single and not eager), logs[-8000:]
+        if single and not eager:
+            assert f"DMTP2 single graph multistream_overlap_draft_context={overlap}" in logs, logs[-8000:]
         if not single or eager:
             for phase in ("DMTP2 T1", "the DMTP2 residual draft trunk"):
                 assert (f"ACL graph replay is active for {phase}." in logs) == (not eager), logs[-8000:]
-    assert runs[0] == runs[1]
+    for result in runs[1:]:
+        assert result == runs[0]
 
 
 def _check_dmtp_prefix_boundary(llm):
