@@ -510,6 +510,15 @@
 #       Remove this guard once upstream permits backend-registered DFlash2
 #       drafts for Qwen4Exp.
 #
+#   4. Target: SpeculativeConfig.needs_eagle_block_drop on vLLM 0.34.
+#      Why: DMTP2 uses method=dflash but native MTP reads the successor
+#           of the last token in a cached block.
+#      How: Honor the declared draft KV dependency so Core can include the
+#           successor in its cache key before the first request.
+#      Related PR: No separate upstream change is needed on newer Core.
+#      Future plan: Remove when all supported versions read the speculator's
+#                   num_hash_lookahead_tokens directly.
+#
 # ** 19. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`

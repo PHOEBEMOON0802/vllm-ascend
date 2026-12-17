@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.config.compilation import CUDAGraphMode
 
 from tests.e2e.conftest import VllmRunner
@@ -66,8 +67,11 @@ def test_dmtp_window_capture_with_runtime_mode_none():
     not (os.getenv("DMTP_TARGET") and os.getenv("DMTP_DRAFT")),
     reason="Set DMTP_TARGET and DMTP_DRAFT to the verifier and the exported draft directory",
 )
-@pytest.mark.parametrize("attention_mode,single", [("anchor", False), ("dflash", False), ("anchor", True)])
-def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single):
+@pytest.mark.parametrize(
+    "attention_mode,single,apc",
+    [("anchor", False, False), ("dflash", False, False), ("anchor", True, False), ("anchor", True, True)],
+)
+def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single, apc):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
@@ -82,7 +86,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
             seed=17,
             async_scheduling=False,
             disable_log_stats=False,
-            enable_prefix_caching=False,
+            enable_prefix_caching=apc,
             additional_config={"draft_attention_mode": attention_mode, "dmtp_single_graph": single},
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
@@ -93,6 +97,9 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
                 "draft_sample_method": "greedy",
             },
         ) as runner:
+            if apc:
+                _check_dmtp_prefix_boundary(runner.model)
+                assert runner.model.reset_prefix_cache()
             # Exercise both captured batch sizes with identical target settings.
             ids = []
             # A non-page-aligned prompt longer than the 2048-token window
@@ -113,3 +120,23 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
             for phase in ("DMTP2 T1", "the DMTP2 residual draft trunk"):
                 assert (f"ACL graph replay is active for {phase}." in logs) == (not eager), logs[-8000:]
     assert runs[0] == runs[1]
+
+
+def _check_dmtp_prefix_boundary(llm):
+    # Use token IDs so tokenizer merges cannot move the boundary. Force a
+    # different successor after the last full block, then repeat that request.
+    prefix = [101, 102, 103, 104] * 512
+    params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+
+    def generate(successor):
+        return llm.generate([{"prompt_token_ids": prefix + [successor, 105]}], params, use_tqdm=False)[0]
+
+    generate(106)
+    changed = generate(107)
+    assert changed.num_cached_tokens < len(prefix)
+    replay = generate(107)
+    assert replay.num_cached_tokens > 0
+    assert llm.reset_prefix_cache()
+    cold = generate(107)
+    assert cold.num_cached_tokens == 0
+    assert changed.outputs[0].token_ids == replay.outputs[0].token_ids == cold.outputs[0].token_ids

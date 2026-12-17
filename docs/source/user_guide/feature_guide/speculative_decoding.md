@@ -346,14 +346,16 @@ Use the standalone `draft/` export and its matching Qwen3.6 target. The target s
 
 New exports can set `dflash_config.mtp_input_mode` independently of the projection. Use `vllm` for post-norm at i+1 or `legacy` for pre-norm at i. For example, a post-norm SiLU run uses `DFlash2T1ResidualDraftModel` with `mtp_input_mode="vllm"` and `mtp_prefix_activation="silu"`. Match the training configuration. The worker logs both choices at startup.
 
-Both paths consume token i+1 and write native KV at row i. The trunk uses the same configured auxiliary layers. Linear exports require `mtp_t1_residual_type="low_rank_linear"` and `mtp_prefix_activation="none"`. Keep prefix caching disabled on vLLM 0.34.0 because DFlash prefix hashes omit the next token needed by native MTP. Linear and post-norm drafts reject unsafe prefix caching at startup.
+Both paths consume token i+1 and write native KV at row i. The trunk uses the same configured auxiliary layers. Linear exports require `mtp_t1_residual_type="low_rank_linear"` and `mtp_prefix_activation="none"`. Automatic prefix caching (APC) supports both post-norm exports. Native MTP reads token i+1 when writing KV at i, so a reusable full block must also match its successor. A shared prefix ending exactly at a block boundary can reuse earlier blocks when the next token differs. The boundary block must be recomputed.
+
+With `--enable-prefix-caching`, check for `DMTP2 APC enabled, num_hash_lookahead_tokens=1` at startup. On vLLM 0.34.0, leave `disable_eagle_block_drop` and `disable_lookahead_block_hashes` unset. Linear and post-norm drafts refuse APC if the engine cannot include the successor, for example with an incompatible KV connector. Use `--no-enable-prefix-caching` in that case. Engines sharing an external KV store must use the same hash settings.
 
 For an eight-slot export, run the target with seven speculative tokens. Set the paths to the complete target checkpoint (including its `mtp.*` tensors) and the exported draft directory.
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
 vllm serve /models/Qwen3.6-35B-A3B \
-  --tensor-parallel-size 2 --no-enable-prefix-caching \
+  --tensor-parallel-size 2 --enable-prefix-caching \
   --speculative-config '{"method":"dflash","model":"/models/run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy","enforce_eager":true}'
 ```
 

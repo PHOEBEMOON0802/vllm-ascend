@@ -10,8 +10,76 @@ from transformers import Qwen3Config
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers import rotary_embedding
+from vllm.v1.core import kv_cache_utils
 
 from vllm_ascend.patch.platform.patch_speculative_config import _normalize_kimi_dflash_rope
+
+
+def _dflash_engine_config(declared):
+    spec = object.__new__(SpeculativeConfig)
+    spec.method = "dflash"
+    spec.custom_method = None
+    spec.draft_model_config = SimpleNamespace(speculator_config_class=declared)
+    if hasattr(SpeculativeConfig, "needs_eagle_block_drop"):
+        spec.disable_eagle_block_drop = False
+        spec.disable_lookahead_block_hashes = False
+    engine = object.__new__(VllmConfig)
+    engine.speculative_config = spec
+    engine.kv_transfer_config = None
+    engine.cache_config = SimpleNamespace(enable_prefix_caching=True)
+    return engine
+
+
+@pytest.mark.parametrize(
+    "declared,expected",
+    [
+        (None, 0),
+        ("vllm.v1.worker.gpu.spec_decode.dflash2.config.DFlash2SpeculatorConfig", 0),
+        ("vllm_ascend.worker.v2.spec_decode.dmtp2.config.DMTP2SpeculatorConfig", 1),
+    ],
+)
+def test_dflash_prefix_hash_policy(declared, expected):
+    engine = _dflash_engine_config(declared)
+    assert engine._resolve_num_hash_lookahead_tokens() == expected
+    engine.cache_config.enable_prefix_caching = False
+    assert engine._resolve_num_hash_lookahead_tokens() == 0
+    if hasattr(SpeculativeConfig, "needs_eagle_block_drop"):
+        engine.cache_config.enable_prefix_caching = True
+        for flag in ("disable_eagle_block_drop", "disable_lookahead_block_hashes"):
+            setattr(engine.speculative_config, flag, True)
+            assert engine._resolve_num_hash_lookahead_tokens() == 0
+            setattr(engine.speculative_config, flag, False)
+
+
+def test_dmtp_prefix_boundary_successor(monkeypatch):
+    engine = _dflash_engine_config("vllm_ascend.worker.v2.spec_decode.dmtp2.config.DMTP2SpeculatorConfig")
+    lookahead = engine._resolve_num_hash_lookahead_tokens()
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"root", raising=False)
+    hasher = kv_cache_utils.get_request_block_hasher(4, lambda key: repr(key).encode(), lookahead)
+
+    def hashes(tokens):
+        return hasher(
+            SimpleNamespace(
+                num_tokens=len(tokens),
+                all_token_ids=tokens,
+                _all_token_ids=tokens,
+                block_hashes=[],
+                mm_features=[],
+                prompt_embeds=None,
+                cache_salt=None,
+                lora_request=None,
+            )
+        )
+
+    prefix = list(range(8))
+    first = hashes(prefix + [11])
+    # No successor yet: only the first block is reusable.
+    assert len(first) == 2
+    assert hashes(prefix) == first[:1]
+    assert hashes(prefix + [11, 12]) == first
+    other = hashes(prefix + [42])
+    assert other[0] == first[0]
+    assert other[1] != first[1]
 
 
 def _kimi_dflash_config_dict():

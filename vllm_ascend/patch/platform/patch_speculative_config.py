@@ -274,3 +274,27 @@ def _install_qwen4_exp_speculative_patch() -> None:
 
 
 _install_qwen4_exp_speculative_patch()
+
+
+def _install_dmtp_lookahead_patch() -> None:
+    """Let older vLLM resolve successor hashes before it builds the scheduler."""
+    method = "needs_eagle_block_drop"
+    mark = "_ascend_dmtp_lookahead"
+    upstream = getattr(SpeculativeConfig, method, None)
+    if upstream is None or getattr(upstream, mark, False):
+        # Newer vLLM reads draft_kv_depends_on_lookahead directly.
+        return
+
+    def needs_eagle_block_drop(self: SpeculativeConfig) -> bool:
+        # v0.34 excludes method=dflash wholesale, but the DMTP2 config
+        # declares a native MTP KV dependency on the next token. Leave
+        # cache settings, connector capability checks and opt-outs to Core.
+        if self.method == "dflash" and getattr(self.speculator_config, "draft_kv_depends_on_lookahead", False) is True:
+            return True
+        return upstream(self)
+
+    setattr(needs_eagle_block_drop, mark, True)
+    setattr(SpeculativeConfig, method, needs_eagle_block_drop)
+
+
+_install_dmtp_lookahead_patch()

@@ -200,14 +200,16 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             raise ValueError("Standalone T1 residual draft requires the target LM head")
 
         self.use_post_norm_t1 = model.model.use_post_norm_t1
-        # vLLM 0.34 excludes DFlash from successor hashing. A different token
-        # after a cached prefix changes the native MTP KV of its last row.
-        if (
-            (self.use_post_norm_t1 or model.model.linear_t1)
-            and self.vllm_config.cache_config.enable_prefix_caching
-            and not self.vllm_config.num_hash_lookahead_tokens
-        ):
-            raise ValueError("DMTP requires successor-aware prefix hashes. Use --no-enable-prefix-caching.")
+        # The engine must already be hashing the next token. Changing the
+        # worker config here cannot repair cache keys created by the engine.
+        if self.vllm_config.cache_config.enable_prefix_caching:
+            lookahead = self.vllm_config.num_hash_lookahead_tokens
+            if (self.use_post_norm_t1 or model.model.linear_t1) and not lookahead:
+                raise ValueError(
+                    "DMTP requires successor-aware prefix hashes. Check the KV connector and speculative "
+                    "hash settings, or use --no-enable-prefix-caching."
+                )
+            logger.info_once("DMTP2 APC enabled, num_hash_lookahead_tokens=%d", lookahead)
         # The trunk FC always consumes exactly the configured taps. Only the
         # pre-norm input needs an additional final pre-norm residual.
         trunk_layers = get_eagle3_aux_layers_from_config(self.speculative_config) or ()
