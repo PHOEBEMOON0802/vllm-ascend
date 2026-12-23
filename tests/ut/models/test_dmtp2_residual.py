@@ -344,6 +344,38 @@ def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, ba
             torch.testing.assert_close(cache, before, equal_nan=True)
 
 
+def test_graph_window_reuses_only_matching_read_and_write_layouts(monkeypatch):
+    # Six per-layer wrappers share the query layout in a single proposal.
+    # Distinct caches still receive each layer's own projection.
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), raising=False)
+    writes = []
+    monkeypatch.setattr(
+        qwen3_dmtp2.DeviceOperator, "reshape_and_cache", lambda k, v, kc, vc, m, **kw: writes.append(kc)
+    )
+    monkeypatch.setattr(qwen3_dmtp2.torch_npu, "npu_fused_infer_attention_score", lambda **kw: (kw["query"], None))
+    tables = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+    slots = torch.arange(253, 261)
+    q = torch.randn(1, 8, 2, 8)
+    caches = torch.randn(9, 2, 4, 128, 2, 8)
+    plans = {}
+
+    def run(index, pages, mapping, window=128):
+        meta = SimpleNamespace(block_tables=pages, slot_mapping=mapping)
+        k, v = caches[index]
+        qwen3_dmtp2._paged_anchor_attention(
+            q, q, q, torch.tensor([125]), k, v, meta, window, 4096, False, plans, runtime_mode=CUDAGraphMode.FULL
+        )
+
+    for i in range(6):
+        run(i, tables, slots)
+    assert len(plans) == 1
+    assert [k.data_ptr() for k in writes] == [caches[i, 0].data_ptr() for i in range(6)]
+    run(6, tables.clone(), slots)
+    run(7, tables, slots.clone())
+    run(8, tables, slots, window=256)
+    assert len(plans) == 4
+
+
 def test_paged_anchor_declines_clipped_query_before_cache_write(monkeypatch):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
     q, k, v = torch.randn(3, 1, 8, 2, 8)

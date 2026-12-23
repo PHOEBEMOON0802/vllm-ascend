@@ -161,7 +161,12 @@ def _paged_anchor_attention(
         width = min(tables.shape[1], (window + slots + 2 * (page_size - 1)) // page_size)
         if batch * width > (key_pages.shape[0] - 1) * pitch + 1:
             return None
-    plan_key = (id(metadata), window, page_size, pitch)
+    # Single-graph capture creates separate metadata wrappers per layer.
+    # Within one proposal the anchor rows are common. Share only the plan
+    # for the same live page table and write slots, never the layer's K/V.
+    # Eager metadata also supplies independent host sequence lengths.
+    layout = (id(tables), id(mapping)) if graph_mode else id(metadata)
+    plan_key = (layout, slots, window, page_size, pitch)
     if plan_key not in plans:
         plans[plan_key] = _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch, mapping)
     pages, kv_lengths, mask, mapping = plans[plan_key]
