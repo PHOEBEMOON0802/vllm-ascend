@@ -838,6 +838,7 @@ class AscendConfig:
     dmtp_single_graph: bool = False
     multistream_overlap_draft_context: bool = False
     draft_fuse_qknorm_rope: bool = False
+    draft_fuse_conv_add_rms_norm: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False

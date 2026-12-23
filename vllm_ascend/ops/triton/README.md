@@ -137,6 +137,7 @@ configuration rather than the runner input or sampling interface.
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
+| [linearnorm/dmtp_conv_add_rms_norm.py](linearnorm/dmtp_conv_add_rms_norm.py) | DMTP convolution and normalization fusion, [interface](docs/dmtp_conv_add_rms_norm.md) |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
 | [linearnorm/split_qkv_rmsnorm_mrope.py](linearnorm/split_qkv_rmsnorm_mrope.py) | Normalization/rotary fusion; [interface and modes](docs/split_qkv_rmsnorm_mrope.md) |

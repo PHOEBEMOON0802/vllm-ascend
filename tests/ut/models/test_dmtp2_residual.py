@@ -467,3 +467,79 @@ def test_paged_anchor_declines_clipped_query_before_cache_write(monkeypatch):
         q, k, v, torch.tensor([253]), kp, vp, meta, 128, 256, False, {}, runtime_mode=CUDAGraphMode.NONE
     )
     assert output is None
+
+
+def test_conv_norm_opt_in(monkeypatch):
+    options = SimpleNamespace()
+    monkeypatch.setattr(qwen3_dmtp2, "get_ascend_config", lambda: options)
+    monkeypatch.setattr(qwen3_dmtp2, "HAS_TRITON", True)
+    profile = SimpleNamespace(device_adaptor_family=qwen3_dmtp2.DeviceAdaptorFamily.STANDARD)
+    monkeypatch.setattr(qwen3_dmtp2, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(qwen3_dmtp2, "enable_custom_op", lambda: True)
+    config = SimpleNamespace(hidden_size=2048, dflash_config=dict(block_size=8, conv_kernel_size=2, conv_group_size=16))
+    assert not qwen3_dmtp2._use_fused_conv_norm(config)
+    options.draft_fuse_conv_add_rms_norm = True
+    assert qwen3_dmtp2._use_fused_conv_norm(config)
+    for key in config.dflash_config:
+        with monkeypatch.context() as patch:
+            patch.setitem(config.dflash_config, key, 4)
+            assert not qwen3_dmtp2._use_fused_conv_norm(config)
+    monkeypatch.setattr(qwen3_dmtp2, "enable_custom_op", lambda: False)
+    assert not qwen3_dmtp2._use_fused_conv_norm(config)
+
+
+@pytest.mark.parametrize("provide_embeds", [False, True])
+def test_conv_norm_across_six_layers(monkeypatch, provide_embeds):
+    # Exercise the real parent loop as baseline, with CPU stand-ins for the
+    # projections. Feed distinct weights to detect a misplaced or repeated norm.
+    class Norm(nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.scale = scale
+
+        def forward(self, x, residual=None):
+            summed = x if residual is None else x + residual
+            output = F.rms_norm(summed, (x.shape[-1],), eps=1e-6) * self.scale
+            return output if residual is None else (output, summed)
+
+    class Conv(nn.Module):
+        def prepare(self, x):
+            return x * 0.75, x * 0.125
+
+        def finish(self, x, delta):
+            return x + delta
+
+    model = qwen3_dmtp2.DMTP2Qwen3Model.__new__(qwen3_dmtp2.DMTP2Qwen3Model)
+    nn.Module.__init__(model)
+    model.do_not_compile = True
+    model.layers = nn.ModuleList()
+    model.norm = Norm(1.25)
+    model.embed_input_ids = lambda ids: ids.float().view(-1, 4) / 10
+    expected_norms = []
+    for i in range(6):
+        layer = T1ResidualDecoderLayer.__new__(T1ResidualDecoderLayer)
+        nn.Module.__init__(layer)
+        layer.input_layernorm = Norm(0.5 + i / 10)
+        layer.post_attention_layernorm = Norm(0.6 + i / 10)
+        layer.attention_conv = Conv()
+        layer.mlp_conv = Conv()
+        layer.attend = lambda positions, x: x.roll(1, -1) + positions[:, None]
+        layer.mlp = nn.SiLU()
+        model.layers.append(layer)
+        expected_norms.extend([layer.input_layernorm, layer.post_attention_layernorm])
+    ids = torch.arange(32)
+    positions = torch.arange(8)
+    embeds = model.embed_input_ids(ids) + 0.5 if provide_embeds else None
+    model.fuse_conv_norm = False
+    expected = model(ids, positions, embeds)
+    calls = []
+    finish = qwen3_dmtp2._finish_add_norm
+
+    def record(conv, hidden, delta, residual, norm):
+        calls.append(norm)
+        return finish(conv, hidden, delta, residual, norm)
+
+    monkeypatch.setattr(qwen3_dmtp2, "_finish_add_norm", record)
+    model.fuse_conv_norm = True
+    torch.testing.assert_close(model(ids, positions, embeds), expected, atol=0, rtol=0)
+    assert calls == expected_norms[1:] + [model.norm]

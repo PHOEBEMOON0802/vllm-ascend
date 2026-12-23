@@ -111,16 +111,17 @@ def test_dmtp_fused_qkv_rereads_positions():
     reason="Set DMTP_TARGET and DMTP_DRAFT to the verifier and the exported draft directory",
 )
 @pytest.mark.parametrize(
-    "attention_mode,single,apc,fuse_qk",
+    "attention_mode,single,apc,fuse_qk,fuse_conv",
     [
-        ("anchor", False, False, False),
-        ("dflash", False, False, False),
-        ("anchor", True, False, False),
-        ("anchor", True, True, False),
-        ("anchor", True, False, True),
+        ("anchor", False, False, False, False),
+        ("dflash", False, False, False, False),
+        ("anchor", True, False, False, False),
+        ("anchor", True, True, False, False),
+        ("anchor", True, False, True, False),
+        pytest.param("anchor", True, False, False, True, id="conv-norm"),
     ],
 )
-def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single, apc, fuse_qk):
+def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single, apc, fuse_qk, fuse_conv):
     # Compare fused replay with fused eager. Different BF16 rounding across
     # kernels can legitimately change a draft, even if verification corrects it.
     if fuse_qk:
@@ -130,6 +131,13 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
 
         if not HAS_TRITON or is_310p():
             pytest.skip("Ascend Triton required")
+    if fuse_conv:
+        from vllm.triton_utils import HAS_TRITON
+
+        from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+
+        if not HAS_TRITON or get_current_hardware_profile().device_adaptor_family is not DeviceAdaptorFamily.STANDARD:
+            pytest.skip("A2/A3 with Triton required")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
@@ -156,6 +164,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
                 "dmtp_single_graph": single,
                 "multistream_overlap_draft_context": overlap,
                 "draft_fuse_qknorm_rope": fuse_qk,
+                "draft_fuse_conv_add_rms_norm": fuse_conv,
             },
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
@@ -186,6 +195,9 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
         logs = captured.out + captured.err
         if fuse_qk:
             assert "DMTP2 anchor using fused Q/K RMSNorm and RoPE." in logs, logs[-8000:]
+        if fuse_conv:
+            assert "DMTP2 using fused Conv Finish + Residual Add + RMSNorm." in logs, logs[-8000:]
+            assert "DMTP2 falling back to separate Conv Finish" not in logs, logs[-8000:]
         if local_argmax:
             assert "DMTP2 T1 using vocabulary-parallel local argmax." in logs, logs[-8000:]
         combined = "ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph)."

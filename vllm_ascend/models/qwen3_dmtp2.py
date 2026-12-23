@@ -33,6 +33,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.device.utils import SWA_INT_MAX
 from vllm_ascend.models.dmtp2_residual import (
     T1HiddenResidual,
@@ -47,7 +48,14 @@ from vllm_ascend.models.qwen3_dflash2 import (
     DFlash2Qwen3Model,
 )
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import enable_custom_op
 from vllm_ascend.worker.v2.spec_decode.dmtp2.config import DMTP2SpeculatorConfig
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.linearnorm.dmtp_conv_add_rms_norm import (
+        dmtp_conv_add_rms_norm,
+        supports_dmtp_conv_add_rms_norm,
+    )
 
 _SUPPORTED_MTP_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"})
 _FIA_PAGE_SIZE = 128
@@ -261,6 +269,46 @@ def _draft_qkv(attention, qkv: torch.Tensor, positions: torch.Tensor, *, fuse: b
     return q, k, v
 
 
+def _use_fused_conv_norm(config) -> bool:
+    if not getattr(get_ascend_config(), "draft_fuse_conv_add_rms_norm", False):
+        return False
+    dc = config.dflash_config
+    if (
+        HAS_TRITON
+        and config.hidden_size == 2048
+        and dc["block_size"] == 8
+        and dc["conv_kernel_size"] == 2
+        and dc["conv_group_size"] == 16
+        and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.STANDARD
+        and enable_custom_op()
+    ):
+        return True
+    logger.info_once("DMTP2 falling back to separate Conv Finish and AddRMSNorm (configuration or backend).")
+    return False
+
+
+def _finish_add_norm(conv, hidden, delta, residual, norm):
+    # Prepare returns coefficients[:, 1], a strided view. Pass its row stride
+    # directly to the kernel without copying the projection output.
+    if (
+        HAS_TRITON
+        and hidden.device.type == "npu"
+        and conv.block_size == 8
+        and conv.group_size == 16
+        and conv.taps == 2
+        and getattr(norm, "bias", None) is None
+        and not isinstance(norm, GemmaRMSNorm)
+        and supports_dmtp_conv_add_rms_norm(hidden, delta, conv.base_kernel[1], residual, norm.weight)
+    ):
+        outputs = dmtp_conv_add_rms_norm(
+            hidden, delta, conv.base_kernel[1], residual, norm.weight, norm.variance_epsilon
+        )
+        logger.info_once("DMTP2 using fused Conv Finish + Residual Add + RMSNorm.")
+        return outputs
+    logger.info_once("DMTP2 falling back to separate Conv Finish and AddRMSNorm (tensor layout or norm).")
+    return norm(conv.finish(hidden, delta), residual)
+
+
 class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
     """Use an anchor-relative window by default, or DFlash per-query SWA."""
 
@@ -300,6 +348,26 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
             raise ValueError(
                 f"T1 residual draft RoPE cache has {cache_len} positions; serving requires {max_model_len}"
             )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        *,
+        next_norm: nn.Module | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if next_norm is None:
+            return super().forward(positions, hidden_states, residual)
+
+        # The caller supplies pre-normalized input and the unnormalized skip.
+        hidden_states, delta = self.attention_conv.prepare(hidden_states)
+        hidden_states = self.attend(positions, hidden_states)
+        hidden_states, residual = _finish_add_norm(
+            self.attention_conv, hidden_states, delta, residual, self.post_attention_layernorm
+        )
+        hidden_states, delta = self.mlp_conv.prepare(hidden_states)
+        return _finish_add_norm(self.mlp_conv, self.mlp(hidden_states), delta, residual, next_norm)
 
     def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.use_dflash_attention:
@@ -375,6 +443,7 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
             prefix=prefix,
         )
         dc = self.config.dflash_config
+        self.fuse_conv_norm = _use_fused_conv_norm(self.config)
         self.linear_t1 = uses_linear_t1(self.config)
         self.use_post_norm_t1 = uses_post_norm_t1(self.config, linear=self.linear_t1)
         if dc["block_size"] != 1 + vllm_config.speculative_config.num_speculative_tokens:
@@ -388,6 +457,23 @@ class DMTP2Qwen3Model(DFlash2Qwen3Model):
             vllm_config.model_config.dtype,
             linear=self.linear_t1,
         )
+
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embeds: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if not self.fuse_conv_norm:
+            return super().forward(input_ids, positions, input_embeds)
+
+        # Move each input norm to the preceding MLP finish. Only layer zero
+        # needs a standalone norm. The final MLP consumes the trunk output norm.
+        residual = self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
+        hidden_states = self.layers[0].input_layernorm(residual)
+        for i, layer in enumerate(self.layers):
+            next_norm = self.layers[i + 1].input_layernorm if i + 1 < len(self.layers) else self.norm
+            hidden_states, residual = layer(
+                positions=positions, hidden_states=hidden_states, residual=residual, next_norm=next_norm
+            )
+        return hidden_states
 
     def _build_fused_kv_buffers(self):
         super()._build_fused_kv_buffers()
