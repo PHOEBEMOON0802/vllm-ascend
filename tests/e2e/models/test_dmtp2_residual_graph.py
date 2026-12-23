@@ -63,26 +63,87 @@ def test_dmtp_window_capture_with_runtime_mode_none():
         torch.testing.assert_close(cache.cpu(), reference.cpu(), rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def test_dmtp_fused_qkv_rereads_positions():
+    """Compare the captured eight-slot draft kernel with FP32 reference arithmetic."""
+    from vllm.triton_utils import HAS_TRITON
+
+    from vllm_ascend.device.device_config import is_310p
+    from vllm_ascend.models.qwen3_dmtp2 import _can_fuse_draft_qk, _draft_qkv
+
+    if not HAS_TRITON or is_310p():
+        pytest.skip("Ascend Triton required")
+    torch.manual_seed(19)
+    opts = {"device": "npu", "dtype": torch.bfloat16}
+    qkv = torch.randn(8, 6144, **opts)
+    cache = torch.rand(4096, 128, **opts)
+    pos = torch.arange(8, device="npu", dtype=torch.int64)
+    attention = SimpleNamespace(
+        head_dim=128,
+        q_size=4096,
+        kv_size=1024,
+        q_norm=SimpleNamespace(weight=torch.rand(128, **opts), variance_epsilon=1e-6),
+        k_norm=SimpleNamespace(weight=torch.rand(128, **opts), variance_epsilon=1e-6),
+        rotary_emb=SimpleNamespace(cos_sin_cache=cache, is_neox_style=True, rotary_dim=128),
+    )
+    assert _can_fuse_draft_qk(attention, qkv, pos)
+    _draft_qkv(attention, qkv, pos, fuse=True)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        q, k, v = _draft_qkv(attention, qkv, pos, fuse=True)
+    for offset in (13, 2173, 4088):
+        pos.copy_(torch.arange(8, device="npu") + offset)
+        qkv.normal_()
+        graph.replay()
+        q_ref, k_ref, v_ref = qkv.cpu().split([4096, 1024, 1024], dim=-1)
+        torch.testing.assert_close(v.cpu(), v_ref, atol=0, rtol=0)
+        cos, sin = cache.cpu()[pos.cpu()].float().unsqueeze(1).chunk(2, -1)
+        for actual, raw, norm in ((q, q_ref, attention.q_norm), (k, k_ref, attention.k_norm)):
+            x = raw.float().reshape(8, -1, 128)
+            x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+            left, right = (x * norm.weight.cpu().float()).chunk(2, -1)
+            expected = torch.cat([left * cos - right * sin, right * cos + left * sin], dim=-1)
+            torch.testing.assert_close(actual.cpu().float(), expected.flatten(1), atol=0.05, rtol=0.005)
+
+
 @pytest.mark.skipif(
     not (os.getenv("DMTP_TARGET") and os.getenv("DMTP_DRAFT")),
     reason="Set DMTP_TARGET and DMTP_DRAFT to the verifier and the exported draft directory",
 )
 @pytest.mark.parametrize(
-    "attention_mode,single,apc",
-    [("anchor", False, False), ("dflash", False, False), ("anchor", True, False), ("anchor", True, True)],
+    "attention_mode,single,apc,fuse_qk",
+    [
+        ("anchor", False, False, False),
+        ("dflash", False, False, False),
+        ("anchor", True, False, False),
+        ("anchor", True, True, False),
+        ("anchor", True, False, True),
+    ],
 )
-def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single, apc):
+def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, single, apc, fuse_qk):
+    # Compare fused replay with fused eager. Different BF16 rounding across
+    # kernels can legitimately change a draft, even if verification corrects it.
+    if fuse_qk:
+        from vllm.triton_utils import HAS_TRITON
+
+        from vllm_ascend.device.device_config import is_310p
+
+        if not HAS_TRITON or is_310p():
+            pytest.skip("Ascend Triton required")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
     runs = []
-    modes = [(True, False), (False, False)]
+    tp = int(os.getenv("DMTP_TP", "1"))
+    modes = [(True, False, False), (False, False, False)]
     if single:
-        modes.append((False, True))
-    for eager, overlap in modes:
+        modes.append((False, True, False))
+        if not apc and tp > 1:
+            modes.append((False, True, True))
+    for eager, overlap, local_argmax in modes:
         with VllmRunner(
             os.environ["DMTP_TARGET"],
-            tensor_parallel_size=int(os.getenv("DMTP_TP", "1")),
+            tensor_parallel_size=tp,
             max_model_len=4096,
             max_num_seqs=2,
             block_size=128,
@@ -94,6 +155,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
                 "draft_attention_mode": attention_mode,
                 "dmtp_single_graph": single,
                 "multistream_overlap_draft_context": overlap,
+                "draft_fuse_qknorm_rope": fuse_qk,
             },
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
@@ -102,6 +164,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
                 "num_speculative_tokens": 7,
                 "enforce_eager": eager,
                 "draft_sample_method": "greedy",
+                "use_local_argmax_reduction": local_argmax,
             },
         ) as runner:
             if apc:
@@ -121,6 +184,10 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode, 
             runs.append((ids, drafts, accepted))
         captured = capfd.readouterr()
         logs = captured.out + captured.err
+        if fuse_qk:
+            assert "DMTP2 anchor using fused Q/K RMSNorm and RoPE." in logs, logs[-8000:]
+        if local_argmax:
+            assert "DMTP2 T1 using vocabulary-parallel local argmax." in logs, logs[-8000:]
         combined = "ACL graph replay is active for DMTP2 T1 + anchor trunk (single graph)."
         assert (combined in logs) == (single and not eager), logs[-8000:]
         if single and not eager:

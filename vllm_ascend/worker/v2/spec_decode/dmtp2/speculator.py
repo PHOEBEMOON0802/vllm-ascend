@@ -381,8 +381,10 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
 
         h_mtp = mtp_hidden[rows]
         self.t1_hidden[:num_reqs] = h_mtp
-        t1_logits = self.model.compute_t1_logits(h_mtp)
-        self.t1_tokens[:num_reqs] = t1_logits.argmax(dim=-1)
+        if getattr(self, "use_local_argmax_reduction", False):
+            self.t1_tokens[:num_reqs] = self.model.get_top_tokens(h_mtp)
+        else:
+            self.t1_tokens[:num_reqs] = self.model.compute_t1_logits(h_mtp).argmax(dim=-1)
 
     @torch.inference_mode()
     def propose(

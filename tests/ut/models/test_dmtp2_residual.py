@@ -21,6 +21,88 @@ from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dmtp2 import DMTP2Qwen3ForCausalLM, T1ResidualDecoderLayer
 
 
+@pytest.mark.parametrize("mode", ["standard", "fine", "replicated", "large_vocab", "legacy", "soft_cap"])
+def test_t1_local_argmax_dispatch(mode):
+    modes = qwen3_dmtp2.VocabParallelMode
+    head = SimpleNamespace(
+        parallel_mode=modes.FINE_GRAINED if mode == "fine" else modes.STANDARD,
+        tp_size=1 if mode == "replicated" else 4,
+        num_embeddings_padded=(1 << 24) + 1 if mode == "large_vocab" else 248320,
+    )
+    processor = SimpleNamespace(scale=1.0, soft_cap=5 if mode == "soft_cap" else None)
+    calls = []
+
+    def local(lm_head, h):
+        assert lm_head is head
+        calls.append("local")
+        return h.argmax(-1)
+
+    def full(h):
+        calls.append("full")
+        return h
+
+    if mode != "legacy":
+        processor.get_top_tokens = local
+    model = SimpleNamespace(lm_head=head, logits_processor=processor, compute_t1_logits=full)
+    hidden = torch.tensor([[3.0, 2.0, 3.0], [-1.0, 1.0, 4.0]])
+    tokens = DMTP2Qwen3ForCausalLM.get_top_tokens(model, hidden)
+    assert tokens.tolist() == [0, 2]
+    assert calls == ["local" if mode == "standard" else "full"]
+
+
+def test_draft_qkv_fusion_guards_and_live_positions(monkeypatch):
+    monkeypatch.setattr(qwen3_dmtp2, "HAS_TRITON", True)
+    dim = 128
+
+    class Rotary:
+        is_neox_style = True
+        rotary_dim = dim
+        cos_sin_cache = torch.randn(96, dim, dtype=torch.bfloat16)
+
+        def __call__(self, positions, q, k):
+            scale = self.cos_sin_cache[positions, :1]
+            return q * scale, k * scale
+
+    def norm():
+        layer = nn.RMSNorm(dim, eps=1e-6, dtype=torch.bfloat16)
+        layer.variance_epsilon = layer.eps
+        return layer
+
+    attn = SimpleNamespace(q_size=4096, kv_size=1024, head_dim=dim, q_norm=norm(), k_norm=norm(), rotary_emb=Rotary())
+    qkv = torch.randn(8, 6144, dtype=torch.bfloat16)
+    positions = torch.arange(8)
+    calls = []
+
+    def fused(**kw):
+        assert kw["q_weight"] is attn.q_norm.weight and kw["k_weight"] is attn.k_norm.weight
+        assert kw["cos_sin_cache"] is attn.rotary_emb.cos_sin_cache
+        assert (kw["q_hidden_size"], kw["kv_hidden_size"], kw["head_dim"], kw["eps"]) == (4096, 1024, 128, 1e-6)
+        calls.append(kw["positions"].clone())
+        return qwen3_dmtp2._draft_qkv(attn, kw["input"], kw["positions"], fuse=False)
+
+    monkeypatch.setattr(qwen3_dmtp2.DeviceOperator, "split_qkv_rmsnorm_rope", fused)
+    for offset in (0, 51):
+        positions.copy_(torch.arange(8) + offset)
+        result = qwen3_dmtp2._draft_qkv(attn, qkv, positions, fuse=True)
+        expected = qwen3_dmtp2._draft_qkv(attn, qkv, positions, fuse=False)
+        torch.testing.assert_close(result, expected)
+        torch.testing.assert_close(calls[-1], positions)
+
+    can_fuse = qwen3_dmtp2._can_fuse_draft_qk
+    assert not can_fuse(attn, qkv.float(), positions)
+    assert not can_fuse(attn, qkv, positions[::2])
+    assert not can_fuse(attn, qkv, positions[None])
+    attn.k_norm.variance_epsilon = 1e-5
+    assert not can_fuse(attn, qkv, positions)
+    attn.k_norm.variance_epsilon = 1e-6
+    attn.rotary_emb.is_neox_style = False
+    assert not can_fuse(attn, qkv, positions)
+    attn.rotary_emb.is_neox_style = True
+    monkeypatch.setattr(qwen3_dmtp2, "HAS_TRITON", False)
+    torch.testing.assert_close(qwen3_dmtp2._draft_qkv(attn, qkv, positions, fuse=True), expected)
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("linear", [False, True])
 def test_exported_t1_conditioner_bfloat16(linear):
     torch.manual_seed(7)

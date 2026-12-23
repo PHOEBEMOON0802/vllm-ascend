@@ -53,7 +53,8 @@ def test_t1_replay_requires_exact_uniform_decode(lengths, prefill, padding, grap
 
 
 @pytest.mark.parametrize("linear", [False, True])
-def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch, linear):
+@pytest.mark.parametrize("local_argmax", [False, True])
+def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch, linear, local_argmax):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.set_forward_context", lambda *args, **kwargs: nullcontext()
     )
@@ -73,7 +74,12 @@ def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch, linear):
     spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=width))
     spec.use_post_norm_t1 = linear
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(width), positions=torch.arange(width))
-    spec.model = SimpleNamespace(mtp_forward=mtp_forward, compute_t1_logits=lambda h: h)
+    spec.use_local_argmax_reduction = local_argmax
+    spec.model = SimpleNamespace(mtp_forward=mtp_forward)
+    if local_argmax:
+        spec.model.get_top_tokens = lambda h: h.argmax(-1)
+    else:
+        spec.model.compute_t1_logits = lambda h: h
     spec.mtp_last_token_indices = torch.tensor([1, 7])
     spec.t1_hidden = torch.zeros(2, width)
     spec.t1_tokens = torch.zeros(2, dtype=torch.long)

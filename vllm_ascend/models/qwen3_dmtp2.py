@@ -28,8 +28,10 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.utils import SWA_INT_MAX
 from vllm_ascend.models.dmtp2_residual import (
@@ -44,6 +46,7 @@ from vllm_ascend.models.qwen3_dflash2 import (
     DFlash2Qwen3ForCausalLM,
     DFlash2Qwen3Model,
 )
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.dmtp2.config import DMTP2SpeculatorConfig
 
 _SUPPORTED_MTP_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"})
@@ -196,6 +199,68 @@ def _paged_anchor_attention(
     return output.transpose(1, 2)
 
 
+def _can_fuse_draft_qk(attention, qkv: torch.Tensor, positions: torch.Tensor) -> bool:
+    # The registered kernel expects packed QKV rows, half-split rotation
+    # and the same epsilon for both norms. Check shapes without device reads.
+    rope = attention.rotary_emb
+    dim = attention.head_dim
+    cache = rope.cos_sin_cache
+    if not (
+        HAS_TRITON
+        and dim == 128
+        and 0 < attention.kv_size <= attention.q_size <= 4096
+        and attention.q_size % dim == attention.kv_size % dim == 0
+        and rope.is_neox_style
+        and rope.rotary_dim == dim
+        and cache.ndim == 2
+        and cache.shape[1] == dim
+        and cache.is_contiguous()
+        and cache.dtype == qkv.dtype == torch.bfloat16
+        and cache.device == qkv.device == positions.device
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.ndim == 1
+        and positions.is_contiguous()
+        and qkv.shape == (positions.shape[0], attention.q_size + 2 * attention.kv_size)
+        and qkv.is_contiguous()
+        and attention.q_norm.variance_epsilon == attention.k_norm.variance_epsilon
+    ):
+        return False
+    return all(
+        norm.weight.dtype == qkv.dtype
+        and norm.weight.shape == (dim,)
+        and norm.weight.is_contiguous()
+        and norm.weight.device == qkv.device
+        and getattr(norm, "bias", None) is None
+        for norm in (attention.q_norm, attention.k_norm)
+    )
+
+
+def _draft_qkv(attention, qkv: torch.Tensor, positions: torch.Tensor, *, fuse: bool):
+    dim = attention.head_dim
+    if fuse and _can_fuse_draft_qk(attention, qkv, positions):
+        logger.info_once("DMTP2 anchor using fused Q/K RMSNorm and RoPE.")
+        return DeviceOperator.split_qkv_rmsnorm_rope(
+            input=qkv,
+            q_weight=attention.q_norm.weight,
+            k_weight=attention.k_norm.weight,
+            q_hidden_size=attention.q_size,
+            kv_hidden_size=attention.kv_size,
+            head_dim=dim,
+            eps=attention.q_norm.variance_epsilon,
+            q_bias=None,
+            k_bias=None,
+            cos_sin_cache=attention.rotary_emb.cos_sin_cache,
+            positions=positions,
+        )
+    if fuse:
+        logger.info_once("DMTP2 anchor falling back to separate Q/K RMSNorm and RoPE.")
+    q, k, v = qkv.split((attention.q_size, attention.kv_size, attention.kv_size), dim=-1)
+    q = attention.q_norm(q.reshape(qkv.shape[0], -1, dim)).flatten(1)
+    k = attention.k_norm(k.reshape(qkv.shape[0], -1, dim)).flatten(1)
+    q, k = attention.rotary_emb(positions, q, k)
+    return q, k, v
+
+
 class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
     """Use an anchor-relative window by default, or DFlash per-query SWA."""
 
@@ -210,6 +275,11 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         max_model_len = vllm_config.model_config.max_model_len
         self.max_model_len = max_model_len
         rope_parameters = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        self.fuse_draft_qk = (
+            getattr(get_ascend_config(), "draft_fuse_qknorm_rope", False)
+            and not is_310p()
+            and rope_parameters.get("rope_type", rope_parameters.get("type", "default")) == "default"
+        )
         if rope_parameters.get("rope_type", rope_parameters.get("type", "default")) == "default":
             layer_config.max_position_embeddings = max(config.max_position_embeddings, max_model_len)
         if self.use_dflash_attention:
@@ -248,11 +318,10 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         if active == 0:
             return torch.zeros_like(hidden_states)
         qkv, _ = attention.qkv_proj(hidden_states[:active])
-        q, k, v = qkv.split((attention.q_size, attention.kv_size, attention.kv_size), dim=-1)
         dim = attention.head_dim
-        q = attention.q_norm(q.reshape(active, -1, dim)).flatten(1)
-        k = attention.k_norm(k.reshape(active, -1, dim)).flatten(1)
-        q, k = attention.rotary_emb(positions[:active], q, k)
+        q, k, v = _draft_qkv(
+            attention, qkv, positions[:active], fuse=getattr(self, "fuse_draft_qk", False) and qkv.device.type == "npu"
+        )
         key_pages, value_pages = layer.kv_cache
         if key_pages.dtype != k.dtype or value_pages.dtype != v.dtype:
             raise ValueError("T1 residual window attention requires unquantized draft KV matching the draft dtype")
@@ -385,6 +454,25 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         # The MTP block shares the verifier LM head, which the DFlash loader
         # already shares into self.lm_head.
         return self.logits_processor(self.lm_head, mtp_hidden)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Greedy native T1 only. The trunk still needs its full Top-K candidates."""
+        head = self.lm_head
+        processor = self.logits_processor
+        # vLLM exchanges FP32 (score, token ID) pairs in the standard TP
+        # group. Fine-grained heads require their own row gather/scatter.
+        if (
+            getattr(head, "parallel_mode", None) is VocabParallelMode.STANDARD
+            and head.tp_size > 1
+            and head.num_embeddings_padded <= (1 << 24)
+            and processor.scale == 1.0
+            and processor.soft_cap is None
+            and hasattr(processor, "get_top_tokens")
+        ):
+            logger.info_once("DMTP2 T1 using vocabulary-parallel local argmax.")
+            return processor.get_top_tokens(head, hidden_states)
+        logger.info_once("DMTP2 T1 falling back to full logits for this LM head.")
+        return self.compute_t1_logits(hidden_states).argmax(dim=-1)
 
     def fuse_t1_embedding(self, t1_embedding: torch.Tensor, mtp_hidden: torch.Tensor) -> torch.Tensor:
         return self.model.mtp_prefix_conditioner(t1_embedding, mtp_hidden)
